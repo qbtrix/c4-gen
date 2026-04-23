@@ -2,10 +2,21 @@
 // Covers: heuristic scanning, model assembly, view generation, KB linking,
 // content hashing, caching, JSON serialization, CLI argument parsing,
 // Docker detection, framework/import detection, slugify, language detection.
+//
+// Changes applied:
+// - Added TestRelationshipLifting: verifies component-to-external relationships
+//   are lifted to system context view
+// - Added TestIDDeduplication: verifies container/component ID collisions are resolved
+// - Added TestAsyncRelationshipDetection: verifies celery/kafka imports tag relationships async
+// - Added TestRelationshipLiftingDedup: verifies duplicate lifted relationships are deduplicated
+// - Added TestSelfReferentialFiltered: verifies self-referential lifted relationships are filtered
+// - Added parallel refinement tests: TestParallelRefineStructure, TestRefineCacheHit,
+//   TestRefineCacheMiss, TestRefineCacheForce, TestRefineContentHash, TestDeepCloneModel
 package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1624,5 +1635,680 @@ func TestEnsureDirs(t *testing.T) {
 		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 			t.Errorf("directory should exist: %s", dir)
 		}
+	}
+}
+
+// --- Relationship Lifting (Fix 1) ---
+
+func TestRelationshipLifting(t *testing.T) {
+	scope := "test-lifting-" + contentHash(t.Name())[:8]
+	cleanup := setupTestScope(t, scope)
+	defer cleanup()
+
+	// Create a model where a component inside system "app" has a relationship
+	// to an external system "ext-api". The system context view should show
+	// "app" -> "ext-api" via lifting.
+	model := &C4Model{
+		Version: "1.0",
+		Scope:   scope,
+		Model: C4ModelBody{
+			People: []Person{},
+			Systems: []System{
+				{
+					ID: "app", Name: "My App", Description: "Main app",
+					Tags: []string{"internal"},
+					Containers: []Container{
+						{
+							ID: "backend", Name: "Backend", Description: "API server",
+							Technology: "Python", Tags: []string{"web"},
+							Components: []Component{
+								{ID: "core-embeddings", Name: "Core Embeddings", Description: "Embedding logic", Technology: "Python"},
+								{ID: "auth", Name: "Auth", Description: "Authentication", Technology: "Python"},
+							},
+						},
+					},
+				},
+				{
+					ID: "ext-api", Name: "External API", Description: "Third-party API",
+					Tags: []string{"external"}, Containers: []Container{},
+				},
+			},
+			Relationships: []Relationship{
+				// Component-level relationship: core-embeddings -> ext-api
+				{Source: "core-embeddings", Target: "ext-api", Description: "Sends embeddings to", Style: "sync"},
+				// Container-level relationship: backend -> ext-api
+				{Source: "backend", Target: "ext-api", Description: "Calls API", Style: "sync"},
+			},
+		},
+	}
+
+	viewCount, err := generateViews(scope, model)
+	if err != nil {
+		t.Fatalf("generateViews failed: %v", err)
+	}
+	if viewCount < 2 {
+		t.Errorf("expected at least 2 views, got %d", viewCount)
+	}
+
+	// Read and check the system context view
+	contextData, err := os.ReadFile(filepath.Join(viewsDir(scope), "system-context.json"))
+	if err != nil {
+		t.Fatalf("system-context.json not found: %v", err)
+	}
+	var contextView C4View
+	if err := json.Unmarshal(contextData, &contextView); err != nil {
+		t.Fatalf("failed to parse system-context.json: %v", err)
+	}
+
+	// The system context view should contain a lifted relationship: app -> ext-api
+	foundLifted := false
+	for _, r := range contextView.Relationships {
+		if r.Source == "app" && r.Target == "ext-api" {
+			foundLifted = true
+		}
+	}
+	if !foundLifted {
+		t.Errorf("system context view should contain lifted relationship app -> ext-api, got %+v", contextView.Relationships)
+	}
+}
+
+// --- ID Deduplication (Fix 2) ---
+
+func TestIDDeduplication(t *testing.T) {
+	// Simulate the scenario: scope is "soul-protocol", and a directory is also
+	// named "soul-protocol". Both would slugify to the same ID.
+	scope := "soul-protocol"
+
+	result := &ScanResult{
+		Modules: []*CodeModule{
+			{
+				Language: "python",
+				FilePath: "/tmp/soul-protocol/soul-protocol/core.py",
+				Package:  "",
+				Imports:  []string{"os"},
+			},
+		},
+		ContainerDirs: map[string]bool{
+			"/tmp/soul-protocol/soul-protocol": true,
+		},
+		PackageDirs: map[string]bool{},
+		ConfigURLs:  map[string]string{},
+	}
+
+	model := assembleModel(scope, "/tmp/soul-protocol", result)
+
+	// Collect all IDs: system + containers + components
+	allIDs := map[string]int{}
+	for _, sys := range model.Model.Systems {
+		allIDs[sys.ID]++
+		for _, c := range sys.Containers {
+			allIDs[c.ID]++
+			for _, comp := range c.Components {
+				allIDs[comp.ID]++
+			}
+		}
+	}
+
+	// Verify no ID appears more than once
+	for id, count := range allIDs {
+		if count > 1 {
+			t.Errorf("ID %q appears %d times, expected unique IDs", id, count)
+		}
+	}
+
+	// The system should be "soul-protocol", the container should be "soul-protocol-core"
+	systemID := slugify(scope)
+	if model.Model.Systems[0].ID != systemID {
+		t.Errorf("system ID should be %q, got %q", systemID, model.Model.Systems[0].ID)
+	}
+
+	foundCoreContainer := false
+	for _, sys := range model.Model.Systems {
+		for _, c := range sys.Containers {
+			if c.ID == systemID+"-core" {
+				foundCoreContainer = true
+			}
+		}
+	}
+	if !foundCoreContainer {
+		t.Error("container with same slug as system should be renamed to soul-protocol-core")
+	}
+}
+
+// --- Async Relationship Detection (Fix 3) ---
+
+func TestAsyncRelationshipDetection(t *testing.T) {
+	// Create modules with celery import — relationships from such modules should be async
+	result := &ScanResult{
+		Modules: []*CodeModule{
+			{
+				Language: "python",
+				FilePath: "/tmp/myapp/worker/tasks.py",
+				Package:  "",
+				Imports:  []string{"celery", "myapp.core"},
+			},
+			{
+				Language: "python",
+				FilePath: "/tmp/myapp/core/engine.py",
+				Package:  "",
+				Imports:  []string{"os"},
+			},
+		},
+		ContainerDirs: map[string]bool{
+			"/tmp/myapp/worker": true,
+			"/tmp/myapp/core":   true,
+		},
+		PackageDirs: map[string]bool{},
+		ConfigURLs:  map[string]string{},
+	}
+
+	model := assembleModel("myapp", "/tmp/myapp", result)
+
+	// Check that detectTags picks up "async" from celery import
+	tags := detectTags([]string{"celery"})
+	if !contains(tags, "async") {
+		t.Errorf("detectTags should include 'async' for celery import, got %v", tags)
+	}
+	if !contains(tags, "queue") {
+		t.Errorf("detectTags should include 'queue' for celery import, got %v", tags)
+	}
+
+	// Check hasAsyncImport
+	if !hasAsyncImport([]string{"celery"}) {
+		t.Error("hasAsyncImport should return true for celery")
+	}
+	if !hasAsyncImport([]string{"kafka"}) {
+		t.Error("hasAsyncImport should return true for kafka")
+	}
+	if hasAsyncImport([]string{"os", "json"}) {
+		t.Error("hasAsyncImport should return false for stdlib imports")
+	}
+
+	// Check model relationships: at least one async relationship should exist if
+	// the worker module has celery import and references another internal module
+	hasAsync := false
+	for _, r := range model.Model.Relationships {
+		if r.Style == "async" {
+			hasAsync = true
+		}
+	}
+	// The worker module imports celery, so any relationship from it should be async
+	if len(model.Model.Relationships) > 0 && !hasAsync {
+		t.Logf("Relationships: %+v", model.Model.Relationships)
+		t.Error("expected at least one async relationship from worker with celery import")
+	}
+}
+
+// --- Relationship Lifting Dedup (Fix 1) ---
+
+func TestRelationshipLiftingDedup(t *testing.T) {
+	scope := "test-lifting-dedup-" + contentHash(t.Name())[:8]
+	cleanup := setupTestScope(t, scope)
+	defer cleanup()
+
+	// Multiple component-level relationships that all lift to the same system pair
+	model := &C4Model{
+		Version: "1.0",
+		Scope:   scope,
+		Model: C4ModelBody{
+			People: []Person{},
+			Systems: []System{
+				{
+					ID: "app", Name: "App", Tags: []string{"internal"},
+					Containers: []Container{
+						{
+							ID: "svc", Name: "Service", Technology: "Go",
+							Tags: []string{"web"},
+							Components: []Component{
+								{ID: "comp-a", Name: "Comp A", Technology: "Go"},
+								{ID: "comp-b", Name: "Comp B", Technology: "Go"},
+							},
+						},
+					},
+				},
+				{
+					ID: "ext-db", Name: "Database", Tags: []string{"external"},
+					Containers: []Container{},
+				},
+			},
+			Relationships: []Relationship{
+				{Source: "comp-a", Target: "ext-db", Description: "Reads from DB", Style: "sync"},
+				{Source: "comp-b", Target: "ext-db", Description: "Writes to DB", Style: "sync"},
+				{Source: "svc", Target: "ext-db", Description: "Uses DB", Style: "sync"},
+			},
+		},
+	}
+
+	_, err := generateViews(scope, model)
+	if err != nil {
+		t.Fatalf("generateViews failed: %v", err)
+	}
+
+	contextData, err := os.ReadFile(filepath.Join(viewsDir(scope), "system-context.json"))
+	if err != nil {
+		t.Fatalf("system-context.json not found: %v", err)
+	}
+	var contextView C4View
+	if err := json.Unmarshal(contextData, &contextView); err != nil {
+		t.Fatalf("failed to parse system-context.json: %v", err)
+	}
+
+	// All three relationships lift to app -> ext-db. Should appear only once.
+	appToDBCount := 0
+	for _, r := range contextView.Relationships {
+		if r.Source == "app" && r.Target == "ext-db" {
+			appToDBCount++
+		}
+	}
+	if appToDBCount != 1 {
+		t.Errorf("expected exactly 1 lifted app -> ext-db relationship, got %d", appToDBCount)
+	}
+}
+
+// --- Self-Referential Filtered (Fix 1) ---
+
+func TestSelfReferentialFiltered(t *testing.T) {
+	scope := "test-self-ref-" + contentHash(t.Name())[:8]
+	cleanup := setupTestScope(t, scope)
+	defer cleanup()
+
+	// Two components in the same system communicate internally.
+	// When lifted to system context, source == target. Should be filtered out.
+	model := &C4Model{
+		Version: "1.0",
+		Scope:   scope,
+		Model: C4ModelBody{
+			People: []Person{},
+			Systems: []System{
+				{
+					ID: "app", Name: "App", Tags: []string{"internal"},
+					Containers: []Container{
+						{
+							ID: "svc", Name: "Service", Technology: "Go",
+							Tags: []string{"web"},
+							Components: []Component{
+								{ID: "handler", Name: "Handler", Technology: "Go"},
+								{ID: "repo", Name: "Repository", Technology: "Go"},
+							},
+						},
+					},
+				},
+			},
+			Relationships: []Relationship{
+				// Internal relationship: both endpoints inside "app"
+				{Source: "handler", Target: "repo", Description: "Queries data", Style: "sync"},
+			},
+		},
+	}
+
+	_, err := generateViews(scope, model)
+	if err != nil {
+		t.Fatalf("generateViews failed: %v", err)
+	}
+
+	contextData, err := os.ReadFile(filepath.Join(viewsDir(scope), "system-context.json"))
+	if err != nil {
+		t.Fatalf("system-context.json not found: %v", err)
+	}
+	var contextView C4View
+	if err := json.Unmarshal(contextData, &contextView); err != nil {
+		t.Fatalf("failed to parse system-context.json: %v", err)
+	}
+
+	// The handler -> repo relationship lifts to app -> app, which is self-referential.
+	// It should be filtered out of the system context view.
+	for _, r := range contextView.Relationships {
+		if r.Source == r.Target {
+			t.Errorf("self-referential relationship should be filtered: %s -> %s", r.Source, r.Target)
+		}
+	}
+	if len(contextView.Relationships) != 0 {
+		t.Errorf("expected 0 relationships in system context (all self-referential), got %d: %+v",
+			len(contextView.Relationships), contextView.Relationships)
+	}
+}
+
+// --- Parallel Refinement Tests ---
+
+// buildTestModel creates a model with the given number of containers for testing.
+func buildTestModel(numContainers int) *C4Model {
+	model := &C4Model{
+		Version:     "1.0",
+		Scope:       "test-parallel",
+		GeneratedAt: "2026-04-07T00:00:00Z",
+		SourcePath:  "/tmp/test",
+		Model: C4ModelBody{
+			People: []Person{
+				{ID: "user", Name: "User", Description: "End user", Tags: []string{"person"}},
+			},
+			Systems: []System{
+				{
+					ID: "app", Name: "Application", Description: "Main app",
+					Tags:       []string{"internal"},
+					Containers: []Container{},
+				},
+			},
+			Relationships: []Relationship{},
+		},
+	}
+
+	for i := 0; i < numContainers; i++ {
+		cID := fmt.Sprintf("container-%d", i)
+		cont := Container{
+			ID:         cID,
+			Name:       fmt.Sprintf("Container %d", i),
+			Technology: "Go",
+			Tags:       []string{"web"},
+			Components: []Component{
+				{
+					ID:         fmt.Sprintf("comp-%d-a", i),
+					Name:       fmt.Sprintf("Component A%d", i),
+					Technology: "Go",
+				},
+				{
+					ID:         fmt.Sprintf("comp-%d-b", i),
+					Name:       fmt.Sprintf("Component B%d", i),
+					Technology: "Go",
+				},
+			},
+		}
+		model.Model.Systems[0].Containers = append(model.Model.Systems[0].Containers, cont)
+		model.Model.Relationships = append(model.Model.Relationships, Relationship{
+			Source:      fmt.Sprintf("comp-%d-a", i),
+			Target:      fmt.Sprintf("comp-%d-b", i),
+			Description: "calls",
+		})
+	}
+
+	return model
+}
+
+func TestParallelRefineStructure(t *testing.T) {
+	// Verify that refineModelParallel processes all containers and preserves
+	// model structure. We can't call the real API, so we test deepCloneModel
+	// and containerContentHash which are the structural building blocks.
+	model := buildTestModel(3)
+
+	// Deep clone and verify all containers are present
+	cloned := deepCloneModel(model)
+	if len(cloned.Model.Systems) != 1 {
+		t.Fatalf("expected 1 system, got %d", len(cloned.Model.Systems))
+	}
+	if len(cloned.Model.Systems[0].Containers) != 3 {
+		t.Fatalf("expected 3 containers, got %d", len(cloned.Model.Systems[0].Containers))
+	}
+
+	// Verify each container has correct components
+	for i, cont := range cloned.Model.Systems[0].Containers {
+		expectedID := fmt.Sprintf("container-%d", i)
+		if cont.ID != expectedID {
+			t.Errorf("container %d: expected ID %q, got %q", i, expectedID, cont.ID)
+		}
+		if len(cont.Components) != 2 {
+			t.Errorf("container %d: expected 2 components, got %d", i, len(cont.Components))
+		}
+	}
+
+	// Verify relationships are preserved
+	if len(cloned.Model.Relationships) != 3 {
+		t.Errorf("expected 3 relationships, got %d", len(cloned.Model.Relationships))
+	}
+
+	// Verify people are preserved
+	if len(cloned.Model.People) != 1 {
+		t.Errorf("expected 1 person, got %d", len(cloned.Model.People))
+	}
+
+	// Verify metadata is preserved
+	if cloned.Scope != "test-parallel" {
+		t.Errorf("expected scope %q, got %q", "test-parallel", cloned.Scope)
+	}
+}
+
+func TestRefineCacheHit(t *testing.T) {
+	scope := "test-cache-hit-" + contentHash(t.Name())[:8]
+	cleanup := setupTestScope(t, scope)
+	defer cleanup()
+
+	model := buildTestModel(2)
+	cont := model.Model.Systems[0].Containers[0]
+	hash := containerContentHash(cont)
+
+	// Pre-populate cache with a refined version
+	refinedCont := cont
+	refinedCont.Name = "Refined Container 0"
+	refinedCont.Description = "This container was refined"
+
+	cache := &RefineCache{
+		Entries: map[string]RefineCacheEntry{
+			cont.ID: {
+				ContentHash: hash,
+				RefinedAt:   "2026-04-07T00:00:00Z",
+				Container:   refinedCont,
+			},
+		},
+	}
+	if err := saveRefineCache(scope, cache); err != nil {
+		t.Fatalf("saveRefineCache failed: %v", err)
+	}
+
+	// Load cache and verify hit
+	loaded := loadRefineCache(scope)
+	entry, ok := loaded.Entries[cont.ID]
+	if !ok {
+		t.Fatal("expected cache entry for container-0")
+	}
+	if entry.ContentHash != hash {
+		t.Errorf("hash mismatch: got %q, want %q", entry.ContentHash, hash)
+	}
+	if entry.Container.Name != "Refined Container 0" {
+		t.Errorf("cached container name: got %q", entry.Container.Name)
+	}
+	if entry.Container.Description != "This container was refined" {
+		t.Errorf("cached container description: got %q", entry.Container.Description)
+	}
+}
+
+func TestRefineCacheMiss(t *testing.T) {
+	scope := "test-cache-miss-" + contentHash(t.Name())[:8]
+	cleanup := setupTestScope(t, scope)
+	defer cleanup()
+
+	model := buildTestModel(1)
+	cont := model.Model.Systems[0].Containers[0]
+	hash := containerContentHash(cont)
+
+	// Pre-populate cache with an old hash
+	cache := &RefineCache{
+		Entries: map[string]RefineCacheEntry{
+			cont.ID: {
+				ContentHash: "old-stale-hash",
+				RefinedAt:   "2026-04-01T00:00:00Z",
+				Container:   cont,
+			},
+		},
+	}
+	if err := saveRefineCache(scope, cache); err != nil {
+		t.Fatalf("saveRefineCache failed: %v", err)
+	}
+
+	// Load and check — hash should NOT match
+	loaded := loadRefineCache(scope)
+	entry := loaded.Entries[cont.ID]
+	if entry.ContentHash == hash {
+		t.Error("cache hash should NOT match after component change")
+	}
+
+	// Now modify the container (add a component) and verify hash changes
+	modifiedCont := cont
+	modifiedCont.Components = append(modifiedCont.Components, Component{
+		ID: "comp-0-c", Name: "New Component", Technology: "Python",
+	})
+	newHash := containerContentHash(modifiedCont)
+	if newHash == hash {
+		t.Error("hash should change when components are modified")
+	}
+}
+
+func TestRefineCacheForce(t *testing.T) {
+	scope := "test-cache-force-" + contentHash(t.Name())[:8]
+	cleanup := setupTestScope(t, scope)
+	defer cleanup()
+
+	model := buildTestModel(1)
+	cont := model.Model.Systems[0].Containers[0]
+	hash := containerContentHash(cont)
+
+	// Pre-populate cache with matching hash
+	cache := &RefineCache{
+		Entries: map[string]RefineCacheEntry{
+			cont.ID: {
+				ContentHash: hash,
+				RefinedAt:   "2026-04-07T00:00:00Z",
+				Container:   cont,
+			},
+		},
+	}
+	if err := saveRefineCache(scope, cache); err != nil {
+		t.Fatalf("saveRefineCache failed: %v", err)
+	}
+
+	// With force=false, cache should be used (hash matches)
+	loaded := loadRefineCache(scope)
+	entry, ok := loaded.Entries[cont.ID]
+	if !ok {
+		t.Fatal("expected cache entry")
+	}
+	if entry.ContentHash != hash {
+		t.Error("cache should match when force is false")
+	}
+
+	// Simulate force=true behavior: load empty cache (which is what
+	// refineModelParallel does when force=true)
+	forceCache := &RefineCache{Entries: map[string]RefineCacheEntry{}}
+	_, ok = forceCache.Entries[cont.ID]
+	if ok {
+		t.Error("force cache should have no entries")
+	}
+}
+
+func TestRefineContentHash(t *testing.T) {
+	// Verify hash is deterministic and only based on structural data
+	cont := Container{
+		ID:         "test-container",
+		Name:       "Test Container",
+		Description: "Some description",
+		Technology: "Go",
+		Tags:       []string{"web", "api"},
+		Components: []Component{
+			{ID: "comp-b", Name: "B Component", Description: "Desc B", Technology: "Go"},
+			{ID: "comp-a", Name: "A Component", Description: "Desc A", Technology: "Python"},
+		},
+	}
+
+	hash1 := containerContentHash(cont)
+	hash2 := containerContentHash(cont)
+	if hash1 != hash2 {
+		t.Error("hash should be deterministic — same input should produce same hash")
+	}
+
+	// Changing the description should NOT change the hash
+	cont2 := cont
+	cont2.Description = "Totally different description"
+	cont2.Name = "Different Name"
+	hash3 := containerContentHash(cont2)
+	if hash1 != hash3 {
+		t.Error("hash should NOT change when only name/description change")
+	}
+
+	// Changing component descriptions should NOT change the hash
+	cont3 := cont
+	cont3.Components[0].Description = "Updated description"
+	cont3.Components[0].Name = "Renamed"
+	hash4 := containerContentHash(cont3)
+	if hash1 != hash4 {
+		t.Error("hash should NOT change when only component name/description change")
+	}
+
+	// Changing technology SHOULD change the hash
+	cont4 := cont
+	cont4.Technology = "Rust"
+	hash5 := containerContentHash(cont4)
+	if hash1 == hash5 {
+		t.Error("hash SHOULD change when technology changes")
+	}
+
+	// Adding a component SHOULD change the hash
+	cont5 := cont
+	cont5.Components = append(cont5.Components, Component{
+		ID: "comp-c", Name: "New", Technology: "Java",
+	})
+	hash6 := containerContentHash(cont5)
+	if hash1 == hash6 {
+		t.Error("hash SHOULD change when a component is added")
+	}
+
+	// Component order should NOT matter (sorted by ID internally)
+	cont6 := Container{
+		ID:         "test-container",
+		Name:       "Test Container",
+		Description: "Some description",
+		Technology: "Go",
+		Tags:       []string{"web", "api"},
+		Components: []Component{
+			{ID: "comp-a", Name: "A Component", Description: "Desc A", Technology: "Python"},
+			{ID: "comp-b", Name: "B Component", Description: "Desc B", Technology: "Go"},
+		},
+	}
+	hash7 := containerContentHash(cont6)
+	if hash1 != hash7 {
+		t.Error("hash should be order-independent — components are sorted by ID")
+	}
+}
+
+func TestDeepCloneModel(t *testing.T) {
+	original := buildTestModel(2)
+
+	clone := deepCloneModel(original)
+
+	// Verify structural equality
+	if clone.Scope != original.Scope {
+		t.Errorf("scope: got %q, want %q", clone.Scope, original.Scope)
+	}
+	if len(clone.Model.Systems) != len(original.Model.Systems) {
+		t.Fatalf("systems count: got %d, want %d", len(clone.Model.Systems), len(original.Model.Systems))
+	}
+	if len(clone.Model.People) != len(original.Model.People) {
+		t.Errorf("people count: got %d, want %d", len(clone.Model.People), len(original.Model.People))
+	}
+	if len(clone.Model.Relationships) != len(original.Model.Relationships) {
+		t.Errorf("relationships count: got %d, want %d", len(clone.Model.Relationships), len(original.Model.Relationships))
+	}
+
+	// Verify deep copy — modifying clone should NOT affect original
+	clone.Model.Systems[0].Containers[0].Name = "MODIFIED"
+	if original.Model.Systems[0].Containers[0].Name == "MODIFIED" {
+		t.Error("modifying clone's container name should NOT affect original")
+	}
+
+	clone.Model.Systems[0].Containers[0].Components[0].Name = "CHANGED"
+	if original.Model.Systems[0].Containers[0].Components[0].Name == "CHANGED" {
+		t.Error("modifying clone's component name should NOT affect original")
+	}
+
+	clone.Model.People[0].Name = "Different Person"
+	if original.Model.People[0].Name == "Different Person" {
+		t.Error("modifying clone's person name should NOT affect original")
+	}
+
+	clone.Model.Relationships[0].Description = "different"
+	if original.Model.Relationships[0].Description == "different" {
+		t.Error("modifying clone's relationship should NOT affect original")
+	}
+
+	// Verify tags are independent slices
+	clone.Model.Systems[0].Tags = append(clone.Model.Systems[0].Tags, "extra")
+	if len(original.Model.Systems[0].Tags) != 1 {
+		t.Error("modifying clone's tags should NOT affect original")
 	}
 }

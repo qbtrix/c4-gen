@@ -6,6 +6,20 @@
 // AST parsing: Go (stdlib go/ast), Python (regex), TypeScript/JS (regex)
 // Storage: JSON model + view files in ~/.knowledge-base/{scope}/c4/
 // External deps: none (stdlib only)
+//
+// Changes applied:
+// - Fix 1: Relationship lifting in generateViews — lifts container/component
+//   relationships to system context view and component relationships to
+//   container view, with dedup and self-referential filtering
+// - Fix 2: ID deduplication in assembleModel — appends "-core"/"-module"
+//   when container/component IDs collide with parent IDs, plus final dedup pass
+// - Fix 3: Async relationship detection — detects async patterns from imports
+//   and tags relationships as style "async" when appropriate
+// - Fix 4: Preserve technology fields in LLM refinement prompt — explicit
+//   instructions to never clear auto-detected technology values
+// - Fix 5: Parallel container refinement — refines each container via separate
+//   goroutines with a worker pool (max 5 concurrent), incremental refine via
+//   content hash caching in refine-cache.json, --force and --max-concurrent flags
 package main
 
 import (
@@ -22,7 +36,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -212,6 +228,33 @@ var frameworkPatterns = map[string]string{
 	"passport":      "auth",
 }
 
+// asyncPatterns maps import/usage patterns that indicate asynchronous communication.
+var asyncPatterns = map[string]bool{
+	"celery":       true,
+	"kombu":        true,
+	"dramatiq":     true,
+	"huey":         true,
+	"asyncio":      true,
+	"aiohttp":      true,
+	"bull":         true,
+	"bullmq":       true,
+	"agenda":       true,
+	"amqplib":      true,
+	"pika":         true,
+	"rabbitmq":     true,
+	"kafka":        true,
+	"nats":         true,
+	"EventEmitter": true,
+	"events":       true,
+	"pubsub":       true,
+	"redis":        true,
+	"goroutine":    true,
+	"chan":          true,
+	"signal":       true,
+	"dispatch":     true,
+	"emit":         true,
+}
+
 // externalServicePatterns maps config/import patterns to external systems.
 var externalServicePatterns = map[string]string{
 	"anthropic":     "Anthropic API",
@@ -354,6 +397,91 @@ func saveCache(scope string, c *ScanCache) error {
 func contentHash(text string) string {
 	h := sha256.Sum256([]byte(text))
 	return fmt.Sprintf("%x", h)
+}
+
+// --- Refine Cache ---
+
+// RefineCacheEntry stores the cached refinement result for a single container.
+type RefineCacheEntry struct {
+	ContentHash string    `json:"content_hash"`
+	RefinedAt   string    `json:"refined_at"`
+	Container   Container `json:"container"`
+}
+
+// RefineCache maps container IDs to their cached refinement entries.
+type RefineCache struct {
+	Entries map[string]RefineCacheEntry `json:"entries"`
+}
+
+func refineCachePath(scope string) string {
+	return filepath.Join(cacheDir(scope), "refine-cache.json")
+}
+
+func loadRefineCache(scope string) *RefineCache {
+	path := refineCachePath(scope)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return &RefineCache{Entries: map[string]RefineCacheEntry{}}
+	}
+	var c RefineCache
+	if err := json.Unmarshal(data, &c); err != nil {
+		return &RefineCache{Entries: map[string]RefineCacheEntry{}}
+	}
+	if c.Entries == nil {
+		c.Entries = map[string]RefineCacheEntry{}
+	}
+	return &c
+}
+
+func saveRefineCache(scope string, c *RefineCache) error {
+	ensureDirs(scope)
+	path := refineCachePath(scope)
+	data, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o644)
+}
+
+// containerContentHash computes a deterministic hash of a container's structural
+// data (components sorted by ID). Excludes name/description since those are
+// what refinement changes.
+func containerContentHash(c Container) string {
+	// Sort components by ID for determinism
+	comps := make([]Component, len(c.Components))
+	copy(comps, c.Components)
+	sort.Slice(comps, func(i, j int) bool {
+		return comps[i].ID < comps[j].ID
+	})
+
+	// Build a minimal struct with only structural data
+	type minComp struct {
+		ID         string `json:"id"`
+		Technology string `json:"technology"`
+		KBArticle  string `json:"kb_article,omitempty"`
+	}
+	type hashData struct {
+		ID         string    `json:"id"`
+		Technology string    `json:"technology"`
+		Tags       []string  `json:"tags"`
+		Components []minComp `json:"components"`
+	}
+
+	hd := hashData{
+		ID:         c.ID,
+		Technology: c.Technology,
+		Tags:       c.Tags,
+	}
+	for _, comp := range comps {
+		hd.Components = append(hd.Components, minComp{
+			ID:         comp.ID,
+			Technology: comp.Technology,
+			KBArticle:  comp.KBArticle,
+		})
+	}
+
+	data, _ := json.Marshal(hd)
+	return contentHash(string(data))
 }
 
 // --- Language Detection ---
@@ -1020,6 +1148,7 @@ func slugify(s string) string {
 }
 
 // detectTags scans imports for known framework patterns and returns tags.
+// Also detects async patterns and adds an "async" tag when found.
 func detectTags(imports []string) []string {
 	tagSet := map[string]bool{}
 	for _, imp := range imports {
@@ -1029,6 +1158,10 @@ func detectTags(imports []string) []string {
 				tagSet[tag] = true
 			}
 		}
+		// Check async patterns
+		if hasAsyncImport([]string{imp}) {
+			tagSet["async"] = true
+		}
 	}
 	var tags []string
 	for tag := range tagSet {
@@ -1036,6 +1169,19 @@ func detectTags(imports []string) []string {
 	}
 	sort.Strings(tags)
 	return tags
+}
+
+// hasAsyncImport checks whether any of the given imports match async patterns.
+func hasAsyncImport(imports []string) bool {
+	for _, imp := range imports {
+		impLower := strings.ToLower(imp)
+		for pattern := range asyncPatterns {
+			if strings.Contains(impLower, strings.ToLower(pattern)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // detectExternalSystems checks imports for known external service patterns.
@@ -1107,6 +1253,11 @@ func assembleModel(scope, sourcePath string, result *ScanResult) *C4Model {
 		}
 		containerID := slugify(containerName)
 
+		// Fix 2: Deduplicate container ID if it collides with the system ID
+		if containerID == systemID {
+			containerID = containerID + "-core"
+		}
+
 		// Determine technology from the dominant language
 		langCount := map[string]int{}
 		allContainerImports := []string{}
@@ -1169,8 +1320,9 @@ func assembleModel(scope, sourcePath string, result *ScanResult) *C4Model {
 				continue // Skip the container-level package itself
 			}
 			compID := slugify(pkg)
+			// Fix 2: Deduplicate component ID if it collides with container ID
 			if compID == containerID {
-				continue
+				compID = compID + "-module"
 			}
 
 			// Determine component technology by scanning its modules
@@ -1203,12 +1355,55 @@ func assembleModel(scope, sourcePath string, result *ScanResult) *C4Model {
 		sys.Containers = append(sys.Containers, container)
 	}
 
+	// Fix 2: Final dedup pass — scan all IDs across containers and components,
+	// resolve any remaining collisions by prefixing with parent name.
+	allIDs := map[string]int{}
+	allIDs[systemID]++
+	for _, c := range sys.Containers {
+		allIDs[c.ID]++
+		for _, comp := range c.Components {
+			allIDs[comp.ID]++
+		}
+	}
+	for ci := range sys.Containers {
+		c := &sys.Containers[ci]
+		if allIDs[c.ID] > 1 {
+			newID := slugify(sys.Name) + "-" + c.ID
+			if newID != c.ID && allIDs[newID] == 0 {
+				allIDs[c.ID]--
+				c.ID = newID
+				allIDs[newID]++
+			}
+		}
+		for ki := range c.Components {
+			comp := &c.Components[ki]
+			if allIDs[comp.ID] > 1 {
+				newID := c.ID + "-" + comp.ID
+				if newID != comp.ID && allIDs[newID] == 0 {
+					allIDs[comp.ID]--
+					comp.ID = newID
+					allIDs[newID]++
+				}
+			}
+		}
+	}
+
 	// Sort containers by ID
 	sort.Slice(sys.Containers, func(i, j int) bool {
 		return sys.Containers[i].ID < sys.Containers[j].ID
 	})
 
 	model.Model.Systems = append(model.Model.Systems, sys)
+
+	// Fix 3: Build a map of element ID to its container tags for async detection.
+	elementTags := map[string][]string{}
+	for _, c := range sys.Containers {
+		elementTags[c.ID] = c.Tags
+		for _, comp := range c.Components {
+			// Components inherit their parent container's tags for async detection
+			elementTags[comp.ID] = c.Tags
+		}
+	}
 
 	// Detect external systems from imports
 	externalSystems := detectExternalSystems(allImports)
@@ -1222,12 +1417,18 @@ func assembleModel(scope, sourcePath string, result *ScanResult) *C4Model {
 		}
 		model.Model.Systems = append(model.Model.Systems, extSys)
 
+		// Fix 3: Determine if the relationship to external system is async
+		relStyle := "sync"
+		if hasAsyncImport(allImports) {
+			relStyle = "async"
+		}
+
 		// Add relationship from main system to external
 		model.Model.Relationships = append(model.Model.Relationships, Relationship{
 			Source:      systemID,
 			Target:      id,
 			Description: fmt.Sprintf("Uses %s", name),
-			Style:       "sync",
+			Style:       relStyle,
 		})
 	}
 
@@ -1284,11 +1485,21 @@ func assembleModel(scope, sourcePath string, result *ScanResult) *C4Model {
 					}
 				}
 				if exists {
+					// Fix 3: Determine relationship style from async patterns
+					relStyle := "sync"
+					if hasAsyncImport(mod.Imports) {
+						relStyle = "async"
+					}
+					// Also check if source or target has "queue" tag
+					if contains(elementTags[srcID], "queue") || contains(elementTags[targetID], "queue") {
+						relStyle = "async"
+					}
+
 					rel := Relationship{
 						Source:      srcID,
 						Target:      targetID,
 						Description: fmt.Sprintf("imports %s", impName),
-						Style:       "sync",
+						Style:       relStyle,
 					}
 					// Deduplicate
 					duplicate := false
@@ -1375,6 +1586,31 @@ func assembleModel(scope, sourcePath string, result *ScanResult) *C4Model {
 
 // --- View Generation ---
 
+// buildElementParentMap returns two maps:
+// 1. elementToSystem: maps every container/component ID to its parent system ID
+// 2. elementToContainer: maps every component ID to its parent container ID
+func buildElementParentMap(model *C4Model) (elementToSystem map[string]string, elementToContainer map[string]string) {
+	elementToSystem = map[string]string{}
+	elementToContainer = map[string]string{}
+
+	for _, sys := range model.Model.Systems {
+		elementToSystem[sys.ID] = sys.ID
+		for _, c := range sys.Containers {
+			elementToSystem[c.ID] = sys.ID
+			elementToContainer[c.ID] = c.ID
+			for _, comp := range c.Components {
+				elementToSystem[comp.ID] = sys.ID
+				elementToContainer[comp.ID] = c.ID
+			}
+		}
+	}
+	for _, p := range model.Model.People {
+		elementToSystem[p.ID] = p.ID
+	}
+
+	return
+}
+
 // generateViews creates level-specific view files from the master model.
 func generateViews(scope string, model *C4Model) (int, error) {
 	viewCount := 0
@@ -1396,34 +1632,40 @@ func generateViews(scope string, model *C4Model) (int, error) {
 	for _, s := range model.Model.Systems {
 		contextView.Elements = append(contextView.Elements, s.ID)
 	}
-	// Add system-level relationships
+	// Fix 1: Build parent maps for relationship lifting
+	elementToSystem, elementToContainer := buildElementParentMap(model)
+
+	// Add system-level relationships with lifting.
+	// For every relationship, lift both source and target to their parent system
+	// (or person). Deduplicate and filter self-referential relationships.
+	contextRelSeen := map[string]bool{}
 	for _, r := range model.Model.Relationships {
-		// Only include relationships where both source and target are systems or people
-		srcIsSystem := false
-		tgtIsSystem := false
-		for _, s := range model.Model.Systems {
-			if s.ID == r.Source {
-				srcIsSystem = true
-			}
-			if s.ID == r.Target {
-				tgtIsSystem = true
-			}
+		liftedSrc := r.Source
+		liftedTgt := r.Target
+		if parentSys, ok := elementToSystem[r.Source]; ok {
+			liftedSrc = parentSys
 		}
-		for _, p := range model.Model.People {
-			if p.ID == r.Source {
-				srcIsSystem = true
-			}
-			if p.ID == r.Target {
-				tgtIsSystem = true
-			}
+		if parentSys, ok := elementToSystem[r.Target]; ok {
+			liftedTgt = parentSys
 		}
-		if srcIsSystem && tgtIsSystem {
-			contextView.Relationships = append(contextView.Relationships, ViewRelation{
-				Source:      r.Source,
-				Target:      r.Target,
-				Description: r.Description,
-			})
+
+		// Filter self-referential relationships (both endpoints in same system)
+		if liftedSrc == liftedTgt {
+			continue
 		}
+
+		// Deduplicate: keep only the first occurrence of each src->tgt pair
+		key := liftedSrc + "->" + liftedTgt
+		if contextRelSeen[key] {
+			continue
+		}
+		contextRelSeen[key] = true
+
+		contextView.Relationships = append(contextView.Relationships, ViewRelation{
+			Source:      liftedSrc,
+			Target:      liftedTgt,
+			Description: r.Description,
+		})
 	}
 
 	if err := saveView(scope, "system-context.json", contextView); err != nil {
@@ -1449,11 +1691,34 @@ func generateViews(scope string, model *C4Model) (int, error) {
 	for _, p := range model.Model.People {
 		containerView.Elements = append(containerView.Elements, p.ID)
 	}
-	// Add container-level relationships
+	// Fix 1: Add container-level relationships with lifting.
+	// Lift component-level endpoints to their parent container when appropriate.
+	containerRelSeen := map[string]bool{}
 	for _, r := range model.Model.Relationships {
+		liftedSrc := r.Source
+		liftedTgt := r.Target
+		if parentContainer, ok := elementToContainer[r.Source]; ok {
+			liftedSrc = parentContainer
+		}
+		if parentContainer, ok := elementToContainer[r.Target]; ok {
+			liftedTgt = parentContainer
+		}
+
+		// Filter self-referential (both endpoints in same container)
+		if liftedSrc == liftedTgt {
+			continue
+		}
+
+		// Deduplicate
+		key := liftedSrc + "->" + liftedTgt
+		if containerRelSeen[key] {
+			continue
+		}
+		containerRelSeen[key] = true
+
 		containerView.Relationships = append(containerView.Relationships, ViewRelation{
-			Source:      r.Source,
-			Target:      r.Target,
+			Source:      liftedSrc,
+			Target:      liftedTgt,
 			Description: r.Description,
 		})
 	}
@@ -1509,45 +1774,276 @@ func generateViews(scope string, model *C4Model) (int, error) {
 
 // --- LLM Refinement ---
 
+// refineLLM is the legacy single-call refinement entry point.
+// Delegates to refineModelParallel with default settings for backward compat.
 func refineLLM(model *C4Model, llmModel, apiKey string) (*C4Model, error) {
+	return refineModelParallel(model, "", llmModel, apiKey, 5, false)
+}
+
+// refineModelParallel refines the C4 model by sending each container to the
+// LLM in parallel goroutines. Uses a worker pool with semaphore to limit
+// concurrent API calls. Supports incremental refinement via content hash
+// caching — containers whose components haven't changed since last
+// refinement are served from cache.
+func refineModelParallel(model *C4Model, scope, llmModel, apiKey string, maxConcurrency int, force bool) (*C4Model, error) {
 	if apiKey == "" {
 		return nil, fmt.Errorf("ANTHROPIC_API_KEY not set")
 	}
+	if maxConcurrency < 1 {
+		maxConcurrency = 1
+	}
 
-	modelJSON, err := json.MarshalIndent(model, "", "  ")
+	// Load refine cache (empty if scope is "" or no cache exists)
+	var cache *RefineCache
+	if scope != "" && !force {
+		cache = loadRefineCache(scope)
+	} else {
+		cache = &RefineCache{Entries: map[string]RefineCacheEntry{}}
+	}
+
+	// Deep clone the model for output
+	refined := deepCloneModel(model)
+
+	sem := make(chan struct{}, maxConcurrency)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	cachedCount := 0
+	refinedCount := 0
+
+	// Build context: list of all container/system names for relationship naming
+	var otherNames []string
+	for _, sys := range model.Model.Systems {
+		otherNames = append(otherNames, sys.Name)
+		for _, cont := range sys.Containers {
+			otherNames = append(otherNames, cont.Name)
+		}
+	}
+
+	// Refine each container in parallel
+	for sysIdx, sys := range model.Model.Systems {
+		for contIdx, container := range sys.Containers {
+			// Check cache
+			hash := containerContentHash(container)
+			if entry, ok := cache.Entries[container.ID]; ok && entry.ContentHash == hash && !force {
+				mu.Lock()
+				refined.Model.Systems[sysIdx].Containers[contIdx] = entry.Container
+				cachedCount++
+				mu.Unlock()
+				continue
+			}
+
+			// Collect relationships involving this container's components
+			compIDs := map[string]bool{container.ID: true}
+			for _, comp := range container.Components {
+				compIDs[comp.ID] = true
+			}
+			var contRels []Relationship
+			for _, rel := range model.Model.Relationships {
+				if compIDs[rel.Source] || compIDs[rel.Target] {
+					contRels = append(contRels, rel)
+				}
+			}
+
+			wg.Add(1)
+			go func(sIdx, cIdx int, cont Container, rels []Relationship, h string) {
+				defer wg.Done()
+				sem <- struct{}{}        // acquire
+				defer func() { <-sem }() // release
+
+				result, err := refineContainer(cont, rels, otherNames, llmModel, apiKey)
+				if err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					return
+				}
+
+				mu.Lock()
+				refined.Model.Systems[sIdx].Containers[cIdx] = *result
+				refinedCount++
+				// Update cache — use post-refine hash so subsequent runs match
+				cache.Entries[cont.ID] = RefineCacheEntry{
+					ContentHash: containerContentHash(*result),
+					RefinedAt:   time.Now().UTC().Format(time.RFC3339),
+					Container:   *result,
+				}
+				mu.Unlock()
+			}(sysIdx, contIdx, container, contRels, hash)
+		}
+	}
+
+	// Refine people + external systems in a separate call
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		sem <- struct{}{}        // acquire
+		defer func() { <-sem }() // release
+
+		people, externals, err := refinePeopleAndExternals(model, otherNames, llmModel, apiKey)
+		if err != nil {
+			mu.Lock()
+			if firstErr == nil {
+				firstErr = err
+			}
+			mu.Unlock()
+			return
+		}
+
+		mu.Lock()
+		refined.Model.People = people
+		// Update only external systems
+		for i, sys := range refined.Model.Systems {
+			if contains(sys.Tags, "external") {
+				for _, ext := range externals {
+					if ext.ID == sys.ID {
+						refined.Model.Systems[i] = ext
+						break
+					}
+				}
+			}
+		}
+		mu.Unlock()
+	}()
+
+	wg.Wait()
+
+	if firstErr != nil {
+		return nil, firstErr
+	}
+
+	// Preserve metadata
+	refined.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
+	refined.Scope = model.Scope
+	refined.SourcePath = model.SourcePath
+	refined.Version = model.Version
+
+	// Save refine cache
+	if scope != "" {
+		_ = saveRefineCache(scope, cache)
+	}
+
+	return refined, nil
+}
+
+// refineContainer sends a single container and its context to the LLM for refinement.
+func refineContainer(cont Container, rels []Relationship, otherNames []string, llmModel, apiKey string) (*Container, error) {
+	contJSON, err := json.MarshalIndent(cont, "", "  ")
 	if err != nil {
 		return nil, err
 	}
 
-	prompt := fmt.Sprintf(`You are a software architect reviewing a C4 architecture model that was auto-generated from source code.
+	relsJSON, _ := json.MarshalIndent(rels, "", "  ")
 
-Your job is to REFINE this model. The current model was heuristically generated and needs improvement.
+	prompt := fmt.Sprintf(`You are a software architect refining a single container from a C4 architecture model.
 
-Tasks:
-1. Improve element names — make them human-readable, not path-based slugs
-2. Write meaningful descriptions for each element (1-2 sentences explaining purpose)
-3. Name relationships properly ("Authenticates users via JWT" not "imports auth")
-4. Add People (users, admins, operators) that interact with the system but can't be inferred from code
-5. Mark systems as internal vs external appropriately
-6. Merge over-granular components into logical groups where sensible
+Refine this container and its components:
+1. Improve names — make them human-readable, not path-based slugs
+2. Write meaningful descriptions (1-2 sentences explaining purpose)
+3. PRESERVE all existing technology fields — never clear auto-detected values
+4. Only ADD technology if a component currently has an empty technology field
+5. Merge over-granular components into logical groups where sensible
+6. When merging, preserve the technology from the most specific component
 7. Fix any incorrect tag assignments
 
-Output ONLY valid JSON in the exact same schema as the input. Preserve all IDs unless merging.
+Other containers/systems in this architecture (for context): %s
+
+Relationships involving this container:
+%s
+
+Output ONLY the refined container as valid JSON matching this schema:
+{"id":"...","name":"...","description":"...","technology":"...","tags":[...],"components":[{"id":"...","name":"...","description":"...","technology":"..."},...]}
+Do NOT wrap in markdown code fences. Preserve all IDs unless merging.
+
+Container to refine:
+%s`, strings.Join(otherNames, ", "), string(relsJSON), string(contJSON))
+
+	text, err := callClaudeAPI(prompt, llmModel, apiKey, 4096)
+	if err != nil {
+		return nil, err
+	}
+
+	var result Container
+	if err := json.Unmarshal([]byte(text), &result); err != nil {
+		return nil, fmt.Errorf("failed to parse container refinement JSON: %w\nraw: %s", err, truncate(text, 200))
+	}
+
+	return &result, nil
+}
+
+// refinePeopleAndExternals refines people and external systems in a single LLM call.
+func refinePeopleAndExternals(model *C4Model, otherNames []string, llmModel, apiKey string) ([]Person, []System, error) {
+	// Collect external systems
+	var externals []System
+	for _, sys := range model.Model.Systems {
+		if contains(sys.Tags, "external") {
+			externals = append(externals, sys)
+		}
+	}
+
+	input := map[string]any{
+		"people":           model.Model.People,
+		"external_systems": externals,
+	}
+	inputJSON, _ := json.MarshalIndent(input, "", "  ")
+
+	// Collect internal system names
+	var internalNames []string
+	for _, sys := range model.Model.Systems {
+		if !contains(sys.Tags, "external") {
+			internalNames = append(internalNames, sys.Name)
+		}
+	}
+
+	prompt := fmt.Sprintf(`You are a software architect reviewing people and external systems in a C4 architecture model.
+
+Internal systems in this architecture: %s
+All containers/systems: %s
+
+Tasks:
+1. Add missing people (users, admins, operators) that interact with the system
+2. Improve descriptions for existing people
+3. Improve external system descriptions
+4. Do NOT add new external systems — only improve existing ones
+
+Output ONLY valid JSON matching this schema:
+{"people":[{"id":"...","name":"...","description":"...","tags":[...]}],"external_systems":[{"id":"...","name":"...","description":"...","tags":["external"],"containers":[]}]}
 Do NOT wrap in markdown code fences.
 
-Current C4 model:
-%s`, string(modelJSON))
+Current people and external systems:
+%s`, strings.Join(internalNames, ", "), strings.Join(otherNames, ", "), string(inputJSON))
 
+	text, err := callClaudeAPI(prompt, llmModel, apiKey, 4096)
+	if err != nil {
+		return model.Model.People, externals, err
+	}
+
+	var result struct {
+		People          []Person `json:"people"`
+		ExternalSystems []System `json:"external_systems"`
+	}
+	if err := json.Unmarshal([]byte(text), &result); err != nil {
+		// On parse failure, return originals unchanged
+		return model.Model.People, externals, nil
+	}
+
+	return result.People, result.ExternalSystems, nil
+}
+
+// callClaudeAPI sends a prompt to the Anthropic API and returns the text response.
+func callClaudeAPI(prompt, llmModel, apiKey string, maxTokens int) (string, error) {
 	body, _ := json.Marshal(map[string]any{
 		"model":      llmModel,
-		"max_tokens": 8192,
-		"system":     "You are a software architecture expert. Output only valid JSON. No markdown fences.",
+		"max_tokens": maxTokens,
+		"system":     "You are a software architecture expert. Output only valid JSON. No markdown fences. Preserve all technology fields from the input model. Never output empty technology strings when the input had a value.",
 		"messages":   []map[string]string{{"role": "user", "content": prompt}},
 	})
 
 	req, err := http.NewRequest("POST", apiURL, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	req.Header.Set("x-api-key", apiKey)
 	req.Header.Set("anthropic-version", apiVersion)
@@ -1556,13 +2052,13 @@ Current C4 model:
 	client := &http.Client{Timeout: 180 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("API request failed: %w", err)
+		return "", fmt.Errorf("API request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	respBody, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("API error %d: %s", resp.StatusCode, string(respBody))
+		return "", fmt.Errorf("API error %d: %s", resp.StatusCode, string(respBody))
 	}
 
 	var apiResp struct {
@@ -1572,11 +2068,11 @@ Current C4 model:
 		} `json:"content"`
 	}
 	if err := json.Unmarshal(respBody, &apiResp); err != nil {
-		return nil, fmt.Errorf("failed to parse API response: %w", err)
+		return "", fmt.Errorf("failed to parse API response: %w", err)
 	}
 
 	if len(apiResp.Content) == 0 {
-		return nil, fmt.Errorf("empty API response")
+		return "", fmt.Errorf("empty API response")
 	}
 
 	text := apiResp.Content[0].Text
@@ -1585,18 +2081,36 @@ Current C4 model:
 	text = strings.TrimSuffix(text, "```")
 	text = strings.TrimSpace(text)
 
-	var refined C4Model
-	if err := json.Unmarshal([]byte(text), &refined); err != nil {
-		return nil, fmt.Errorf("failed to parse LLM output as JSON: %w\nraw: %s", err, truncate(text, 200))
+	return text, nil
+}
+
+// deepCloneModel creates a deep copy of a C4Model via JSON round-trip.
+func deepCloneModel(model *C4Model) *C4Model {
+	data, err := json.Marshal(model)
+	if err != nil {
+		// Fallback: return a shallow copy (shouldn't happen for valid models)
+		copy := *model
+		return &copy
 	}
+	var clone C4Model
+	if err := json.Unmarshal(data, &clone); err != nil {
+		copy := *model
+		return &copy
+	}
+	return &clone
+}
 
-	// Preserve metadata
-	refined.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
-	refined.Scope = model.Scope
-	refined.SourcePath = model.SourcePath
-	refined.Version = model.Version
-
-	return &refined, nil
+// flagInt parses an integer flag from args, returning defaultVal if not found.
+func flagInt(args []string, name string, defaultVal int) int {
+	for i, a := range args {
+		if a == name && i+1 < len(args) {
+			v, err := strconv.Atoi(args[i+1])
+			if err == nil {
+				return v
+			}
+		}
+	}
+	return defaultVal
 }
 
 // --- KB Linking ---
@@ -1827,6 +2341,8 @@ func cmdRefine(args []string) {
 	scope := flagStr(args, "--scope", "default")
 	llmModel := flagStr(args, "--model", defaultModel)
 	jsonOut := flagBool(args, "--json")
+	force := flagBool(args, "--force")
+	maxConcurrent := flagInt(args, "--max-concurrent", 5)
 	apiKey := os.Getenv("ANTHROPIC_API_KEY")
 
 	model, err := loadModel(scope)
@@ -1834,14 +2350,42 @@ func cmdRefine(args []string) {
 		fatal("No model found for scope %q. Run 'c4 scan' first. (%v)", scope, err)
 	}
 
+	// Count containers and check cache for progress reporting
+	totalContainers := 0
+	cachedContainers := 0
+	var cache *RefineCache
+	if !force {
+		cache = loadRefineCache(scope)
+	} else {
+		cache = &RefineCache{Entries: map[string]RefineCacheEntry{}}
+	}
+	for _, sys := range model.Model.Systems {
+		for _, cont := range sys.Containers {
+			totalContainers++
+			hash := containerContentHash(cont)
+			if entry, ok := cache.Entries[cont.ID]; ok && entry.ContentHash == hash && !force {
+				cachedContainers++
+			}
+		}
+	}
+	toRefine := totalContainers - cachedContainers
+
 	if !jsonOut {
-		fmt.Printf("Refining model for scope: %s (using %s)\n", scope, llmModel)
+		if force {
+			fmt.Printf("Refining model for scope: %s (using %s, --force: bypassing cache)\n", scope, llmModel)
+		} else {
+			fmt.Printf("Refining model for scope: %s (using %s)\n", scope, llmModel)
+		}
+		fmt.Printf("Refining %d containers (%d cached, %d to refine)...\n", totalContainers, cachedContainers, toRefine)
 	}
 
-	refined, err := refineLLM(model, llmModel, apiKey)
+	start := time.Now()
+	refined, err := refineModelParallel(model, scope, llmModel, apiKey, maxConcurrent, force)
 	if err != nil {
 		fatal("Refinement failed: %v", err)
 	}
+	durationMs := time.Since(start).Milliseconds()
+	durationSec := float64(durationMs) / 1000.0
 
 	if err := saveModel(scope, refined); err != nil {
 		fatal("Failed to save refined model: %v", err)
@@ -1849,18 +2393,23 @@ func cmdRefine(args []string) {
 
 	if jsonOut {
 		printJSON(map[string]any{
-			"scope":    scope,
-			"status":   "refined",
-			"model":    llmModel,
-			"people":   len(refined.Model.People),
-			"systems":  len(refined.Model.Systems),
-			"relationships": len(refined.Model.Relationships),
+			"scope":              scope,
+			"status":             "refined",
+			"model":              llmModel,
+			"people":             len(refined.Model.People),
+			"systems":            len(refined.Model.Systems),
+			"relationships":      len(refined.Model.Relationships),
+			"cached_containers":  cachedContainers,
+			"refined_containers": toRefine,
+			"duration_ms":        durationMs,
 		})
 	} else {
-		fmt.Printf("\nRefinement complete:\n")
+		fmt.Printf("\nRefinement complete in %.1fs:\n", durationSec)
 		fmt.Printf("  People:        %d\n", len(refined.Model.People))
 		fmt.Printf("  Systems:       %d\n", len(refined.Model.Systems))
 		fmt.Printf("  Relationships: %d\n", len(refined.Model.Relationships))
+		fmt.Printf("  Cached:        %d containers\n", cachedContainers)
+		fmt.Printf("  Refined:       %d containers\n", toRefine)
 		fmt.Printf("\nModel saved to: %s\n", modelPath(scope))
 	}
 }
@@ -1893,6 +2442,10 @@ func cmdViews(args []string) {
 
 func cmdLink(args []string) {
 	scope := flagStr(args, "--scope", "default")
+	kbScope := flagStr(args, "--kb-scope", "")
+	if kbScope == "" {
+		kbScope = scope
+	}
 	jsonOut := flagBool(args, "--json")
 
 	model, err := loadModel(scope)
@@ -1900,7 +2453,7 @@ func cmdLink(args []string) {
 		fatal("No model found for scope %q. Run 'c4 scan' first. (%v)", scope, err)
 	}
 
-	linked := linkKBArticles(model, scope)
+	linked := linkKBArticles(model, kbScope)
 
 	if err := saveModel(scope, model); err != nil {
 		fatal("Failed to save model after linking: %v", err)
@@ -1908,14 +2461,15 @@ func cmdLink(args []string) {
 
 	if jsonOut {
 		printJSON(map[string]any{
-			"scope":  scope,
-			"linked": linked,
+			"scope":    scope,
+			"kb_scope": kbScope,
+			"linked":   linked,
 		})
 	} else {
 		if linked == 0 {
-			articles := loadWikiArticles(scope)
+			articles := loadWikiArticles(kbScope)
 			if len(articles) == 0 {
-				fmt.Printf("No KB wiki articles found for scope %q.\n", scope)
+				fmt.Printf("No KB wiki articles found for scope %q.\n", kbScope)
 				fmt.Println("Run 'kb build' to create wiki articles first.")
 			} else {
 				fmt.Printf("No matches found (%d articles checked).\n", len(articles))
@@ -2230,6 +2784,8 @@ Global flags:
   --scope NAME           Knowledge scope (default: directory name or "default")
   --json                 Output as JSON (for machine consumption)
   --model MODEL          LLM model for refinement (default: claude-haiku-4-5-20251001)
+  --force                Bypass refine cache, re-refine all containers
+  --max-concurrent N     Max parallel API calls during refinement (default: 5)
 
 Examples:
   c4 scan ./src/myapp --scope myapp
