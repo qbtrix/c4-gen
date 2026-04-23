@@ -20,6 +20,10 @@
 // - Fix 5: Parallel container refinement — refines each container via separate
 //   goroutines with a worker pool (max 5 concurrent), incremental refine via
 //   content hash caching in refine-cache.json, --force and --max-concurrent flags
+// - Fix 6: Agent mode for refine — --prepare emits per-container prompts as JSON
+//   (no API calls); --accept reads compiled refinements from stdin and merges
+//   into model + cache. buildRefinePrompt extracted as pure helper used by both
+//   live refine and agent-mode prepare path.
 package main
 
 import (
@@ -1928,16 +1932,14 @@ func refineModelParallel(model *C4Model, scope, llmModel, apiKey string, maxConc
 	return refined, nil
 }
 
-// refineContainer sends a single container and its context to the LLM for refinement.
-func refineContainer(cont Container, rels []Relationship, otherNames []string, llmModel, apiKey string) (*Container, error) {
-	contJSON, err := json.MarshalIndent(cont, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-
+// buildRefinePrompt builds the refinement prompt for a single container.
+// Pure function: same inputs always produce the same output. Used by both
+// the live refine path (refineContainer) and the agent-mode prepare path
+// (cmdRefinePrepare) so both stay in exact lockstep.
+func buildRefinePrompt(otherNames []string, cont *Container, rels []Relationship) string {
+	contJSON, _ := json.MarshalIndent(cont, "", "  ")
 	relsJSON, _ := json.MarshalIndent(rels, "", "  ")
-
-	prompt := fmt.Sprintf(`You are a software architect refining a single container from a C4 architecture model.
+	return fmt.Sprintf(`You are a software architect refining a single container from a C4 architecture model.
 
 Refine this container and its components:
 1. Improve names — make them human-readable, not path-based slugs
@@ -1959,6 +1961,11 @@ Do NOT wrap in markdown code fences. Preserve all IDs unless merging.
 
 Container to refine:
 %s`, strings.Join(otherNames, ", "), string(relsJSON), string(contJSON))
+}
+
+// refineContainer sends a single container and its context to the LLM for refinement.
+func refineContainer(cont Container, rels []Relationship, otherNames []string, llmModel, apiKey string) (*Container, error) {
+	prompt := buildRefinePrompt(otherNames, &cont, rels)
 
 	text, err := callClaudeAPI(prompt, llmModel, apiKey, 4096)
 	if err != nil {
@@ -1971,6 +1978,158 @@ Container to refine:
 	}
 
 	return &result, nil
+}
+
+// --- Agent Mode Structs ---
+
+// PrepareContainerEntry is one entry in the prepare output — one per container needing refinement.
+type PrepareContainerEntry struct {
+	SystemID    string `json:"system_id"`
+	ContainerID string `json:"container_id"`
+	Name        string `json:"name"`
+	Hash        string `json:"hash"`
+	Prompt      string `json:"prompt"`
+}
+
+// PrepareDocument is the full JSON document emitted by --prepare.
+type PrepareDocument struct {
+	Scope      string                  `json:"scope"`
+	PreparedAt string                  `json:"prepared_at"`
+	Containers []PrepareContainerEntry `json:"containers"`
+}
+
+// RefinementEntry is one refined container in the accept input.
+type RefinementEntry struct {
+	ContainerID string    `json:"container_id"`
+	Refined     Container `json:"refined"`
+}
+
+// AcceptDocument is the JSON document read from stdin by --accept.
+type AcceptDocument struct {
+	Scope       string            `json:"scope"`
+	Refinements []RefinementEntry `json:"refinements"`
+}
+
+// --- Agent Mode Commands ---
+
+// cmdRefinePrepare loads the model, iterates containers needing refinement
+// (respecting the refine-cache), builds the per-container prompts identical
+// to what the live refine sends to Claude, and emits a single pretty-printed
+// JSON document to stdout. No API calls are made.
+func cmdRefinePrepare(scope string) {
+	model, err := loadModel(scope)
+	if err != nil {
+		fatal("No model found for scope %q. Run 'c4 scan' first. (%v)", scope, err)
+	}
+
+	cache := loadRefineCache(scope)
+
+	// Build context: all container/system names (same as live refine)
+	var otherNames []string
+	for _, sys := range model.Model.Systems {
+		otherNames = append(otherNames, sys.Name)
+		for _, cont := range sys.Containers {
+			otherNames = append(otherNames, cont.Name)
+		}
+	}
+
+	var entries []PrepareContainerEntry
+	for _, sys := range model.Model.Systems {
+		for _, container := range sys.Containers {
+			// Skip if cached (same logic as live refine lines 1826-1833)
+			hash := containerContentHash(container)
+			if entry, ok := cache.Entries[container.ID]; ok && entry.ContentHash == hash {
+				continue
+			}
+
+			// Collect relationships involving this container (same as live refine)
+			compIDs := map[string]bool{container.ID: true}
+			for _, comp := range container.Components {
+				compIDs[comp.ID] = true
+			}
+			var contRels []Relationship
+			for _, rel := range model.Model.Relationships {
+				if compIDs[rel.Source] || compIDs[rel.Target] {
+					contRels = append(contRels, rel)
+				}
+			}
+
+			prompt := buildRefinePrompt(otherNames, &container, contRels)
+			entries = append(entries, PrepareContainerEntry{
+				SystemID:    sys.ID,
+				ContainerID: container.ID,
+				Name:        container.Name,
+				Hash:        hash,
+				Prompt:      prompt,
+			})
+		}
+	}
+
+	doc := PrepareDocument{
+		Scope:      scope,
+		PreparedAt: time.Now().UTC().Format(time.RFC3339),
+		Containers: entries,
+	}
+
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(doc); err != nil {
+		fatal("Failed to encode prepare document: %v", err)
+	}
+}
+
+// cmdRefineAccept reads a JSON document from stdin (compiled refinements),
+// merges each refined container into the model, updates refine-cache.json,
+// and saves model.json. No API calls are made.
+func cmdRefineAccept(scope string) {
+	var doc AcceptDocument
+	dec := json.NewDecoder(os.Stdin)
+	if err := dec.Decode(&doc); err != nil {
+		fatal("Failed to decode accept document from stdin: %v", err)
+	}
+
+	model, err := loadModel(scope)
+	if err != nil {
+		fatal("No model found for scope %q. Run 'c4 scan' first. (%v)", scope, err)
+	}
+
+	cache := loadRefineCache(scope)
+	updatedCount := 0
+
+	for _, entry := range doc.Refinements {
+		found := false
+		for sysIdx := range model.Model.Systems {
+			for cIdx := range model.Model.Systems[sysIdx].Containers {
+				if model.Model.Systems[sysIdx].Containers[cIdx].ID == entry.ContainerID {
+					model.Model.Systems[sysIdx].Containers[cIdx] = entry.Refined
+					// Update cache — use post-refine hash so subsequent refine (API) skips it
+					cache.Entries[entry.ContainerID] = RefineCacheEntry{
+						ContentHash: containerContentHash(entry.Refined),
+						RefinedAt:   time.Now().UTC().Format(time.RFC3339),
+						Container:   entry.Refined,
+					}
+					updatedCount++
+					found = true
+					break
+				}
+			}
+			if found {
+				break
+			}
+		}
+		if !found {
+			fmt.Fprintf(os.Stderr, "Warning: container %q not found in model, skipping\n", entry.ContainerID)
+		}
+	}
+
+	if err := saveModel(scope, model); err != nil {
+		fatal("Failed to save model: %v", err)
+	}
+	if err := saveRefineCache(scope, cache); err != nil {
+		fatal("Failed to save refine cache: %v", err)
+	}
+
+	fmt.Printf("Accept complete: %d container(s) merged into model for scope %q\n", updatedCount, scope)
 }
 
 // refinePeopleAndExternals refines people and external systems in a single LLM call.
@@ -2339,6 +2498,21 @@ func cmdScan(args []string) {
 
 func cmdRefine(args []string) {
 	scope := flagStr(args, "--scope", "default")
+	prepare := flagBool(args, "--prepare")
+	accept := flagBool(args, "--accept")
+
+	if prepare && accept {
+		fatal("--prepare and --accept are mutually exclusive")
+	}
+	if prepare {
+		cmdRefinePrepare(scope)
+		return
+	}
+	if accept {
+		cmdRefineAccept(scope)
+		return
+	}
+
 	llmModel := flagStr(args, "--model", defaultModel)
 	jsonOut := flagBool(args, "--json")
 	force := flagBool(args, "--force")

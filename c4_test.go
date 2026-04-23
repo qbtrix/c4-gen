@@ -12,11 +12,15 @@
 // - Added TestSelfReferentialFiltered: verifies self-referential lifted relationships are filtered
 // - Added parallel refinement tests: TestParallelRefineStructure, TestRefineCacheHit,
 //   TestRefineCacheMiss, TestRefineCacheForce, TestRefineContentHash, TestDeepCloneModel
+// - Added agent-mode tests: TestRefinePrepareEmitsValidJSON, TestRefineAcceptMergesIntoModel,
+//   TestRefinePromptBuilderStability
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -2310,5 +2314,337 @@ func TestDeepCloneModel(t *testing.T) {
 	clone.Model.Systems[0].Tags = append(clone.Model.Systems[0].Tags, "extra")
 	if len(original.Model.Systems[0].Tags) != 1 {
 		t.Error("modifying clone's tags should NOT affect original")
+	}
+}
+
+// --- Agent Mode (prepare / accept) ---
+
+// buildAgentTestModel creates a model with 2 systems and 3 containers for agent-mode tests.
+func buildAgentTestModel(scope string) *C4Model {
+	return &C4Model{
+		Version:     "1.0",
+		Scope:       scope,
+		GeneratedAt: "2026-04-23T00:00:00Z",
+		SourcePath:  "/tmp/agent-test",
+		Model: C4ModelBody{
+			People: []Person{
+				{ID: "user", Name: "User", Description: "End user", Tags: []string{"person"}},
+			},
+			Systems: []System{
+				{
+					ID: "sys-a", Name: "System A", Description: "First system",
+					Tags: []string{"internal"},
+					Containers: []Container{
+						{
+							ID:         "cont-a1",
+							Name:       "Container A1",
+							Description: "First container in A",
+							Technology: "Go",
+							Tags:       []string{"web"},
+							Components: []Component{
+								{ID: "comp-a1-x", Name: "Component X", Description: "X", Technology: "Go"},
+							},
+						},
+						{
+							ID:         "cont-a2",
+							Name:       "Container A2",
+							Description: "Second container in A",
+							Technology: "Python",
+							Tags:       []string{"worker"},
+							Components: []Component{
+								{ID: "comp-a2-y", Name: "Component Y", Description: "Y", Technology: "Python"},
+							},
+						},
+					},
+				},
+				{
+					ID: "sys-b", Name: "System B", Description: "Second system",
+					Tags: []string{"internal"},
+					Containers: []Container{
+						{
+							ID:         "cont-b1",
+							Name:       "Container B1",
+							Description: "First container in B",
+							Technology: "TypeScript",
+							Tags:       []string{"frontend"},
+							Components: []Component{
+								{ID: "comp-b1-z", Name: "Component Z", Description: "Z", Technology: "React"},
+							},
+						},
+					},
+				},
+			},
+			Relationships: []Relationship{
+				{Source: "cont-a1", Target: "cont-b1", Description: "calls", Technology: "HTTP", Style: "sync"},
+			},
+		},
+	}
+}
+
+func TestRefinePrepareEmitsValidJSON(t *testing.T) {
+	scope := "test-prepare-" + contentHash(t.Name())[:8]
+	cleanup := setupTestScope(t, scope)
+	defer cleanup()
+
+	model := buildAgentTestModel(scope)
+	if err := saveModel(scope, model); err != nil {
+		t.Fatalf("saveModel failed: %v", err)
+	}
+
+	// Capture stdout
+	oldStdout := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+
+	cmdRefinePrepare(scope)
+
+	w.Close()
+	os.Stdout = oldStdout
+
+	var buf bytes.Buffer
+	io.Copy(&buf, r)
+	output := buf.String()
+
+	if output == "" {
+		t.Fatal("cmdRefinePrepare produced no output")
+	}
+
+	var doc PrepareDocument
+	if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+		t.Fatalf("output is not valid JSON: %v\noutput: %s", err, output)
+	}
+
+	if doc.Scope != scope {
+		t.Errorf("scope: got %q, want %q", doc.Scope, scope)
+	}
+	if doc.PreparedAt == "" {
+		t.Error("prepared_at should not be empty")
+	}
+	if len(doc.Containers) != 3 {
+		t.Errorf("containers: got %d, want 3", len(doc.Containers))
+	}
+
+	seen := map[string]bool{}
+	for _, c := range doc.Containers {
+		if c.ContainerID == "" {
+			t.Error("container entry missing container_id")
+		}
+		if c.SystemID == "" {
+			t.Error("container entry missing system_id")
+		}
+		if c.Name == "" {
+			t.Error("container entry missing name")
+		}
+		if c.Hash == "" {
+			t.Error("container entry missing hash")
+		}
+		if c.Prompt == "" {
+			t.Error("container entry missing prompt")
+		}
+		if seen[c.ContainerID] {
+			t.Errorf("duplicate container_id: %s", c.ContainerID)
+		}
+		seen[c.ContainerID] = true
+	}
+
+	// Verify expected container IDs are all present
+	for _, id := range []string{"cont-a1", "cont-a2", "cont-b1"} {
+		if !seen[id] {
+			t.Errorf("container %q not found in prepare output", id)
+		}
+	}
+}
+
+func TestRefinePrepareRespectsCache(t *testing.T) {
+	scope := "test-prepare-cache-" + contentHash(t.Name())[:8]
+	cleanup := setupTestScope(t, scope)
+	defer cleanup()
+
+	model := buildAgentTestModel(scope)
+	if err := saveModel(scope, model); err != nil {
+		t.Fatalf("saveModel failed: %v", err)
+	}
+
+	// Pre-populate cache for cont-a1
+	cont := model.Model.Systems[0].Containers[0] // cont-a1
+	hash := containerContentHash(cont)
+	cache := &RefineCache{
+		Entries: map[string]RefineCacheEntry{
+			"cont-a1": {
+				ContentHash: hash,
+				RefinedAt:   "2026-04-23T00:00:00Z",
+				Container:   cont,
+			},
+		},
+	}
+	if err := saveRefineCache(scope, cache); err != nil {
+		t.Fatalf("saveRefineCache failed: %v", err)
+	}
+
+	// Capture stdout
+	oldStdout := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+	cmdRefinePrepare(scope)
+	w.Close()
+	os.Stdout = oldStdout
+
+	var buf bytes.Buffer
+	io.Copy(&buf, r)
+
+	var doc PrepareDocument
+	if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+		t.Fatalf("bad JSON: %v", err)
+	}
+
+	// Only 2 containers should appear (cont-a1 is cached)
+	if len(doc.Containers) != 2 {
+		t.Errorf("expected 2 containers (cache hit for cont-a1), got %d", len(doc.Containers))
+	}
+	for _, c := range doc.Containers {
+		if c.ContainerID == "cont-a1" {
+			t.Error("cont-a1 should have been skipped (cache hit)")
+		}
+	}
+}
+
+func TestRefineAcceptMergesIntoModel(t *testing.T) {
+	scope := "test-accept-" + contentHash(t.Name())[:8]
+	cleanup := setupTestScope(t, scope)
+	defer cleanup()
+
+	model := buildAgentTestModel(scope)
+	if err := saveModel(scope, model); err != nil {
+		t.Fatalf("saveModel failed: %v", err)
+	}
+
+	// Build accept payload with 1 refinement for cont-a1
+	refined := Container{
+		ID:          "cont-a1",
+		Name:        "Container A1 Refined",
+		Description: "Refined description",
+		Technology:  "Go/Fiber",
+		Tags:        []string{"web", "api"},
+		Components: []Component{
+			{ID: "comp-a1-x", Name: "Component X Refined", Description: "Refined X", Technology: "Go"},
+		},
+	}
+	acceptDoc := AcceptDocument{
+		Scope: scope,
+		Refinements: []RefinementEntry{
+			{ContainerID: "cont-a1", Refined: refined},
+		},
+	}
+	acceptJSON, _ := json.Marshal(acceptDoc)
+
+	// Feed via stdin
+	oldStdin := os.Stdin
+	r, w, _ := os.Pipe()
+	os.Stdin = r
+	w.Write(acceptJSON)
+	w.Close()
+
+	// Capture stdout to suppress output
+	oldStdout := os.Stdout
+	rs, ws, _ := os.Pipe()
+	os.Stdout = ws
+
+	cmdRefineAccept(scope)
+
+	ws.Close()
+	os.Stdout = oldStdout
+	os.Stdin = oldStdin
+	io.Copy(io.Discard, rs)
+
+	// Load the updated model and verify
+	updated, err := loadModel(scope)
+	if err != nil {
+		t.Fatalf("loadModel failed: %v", err)
+	}
+
+	var found *Container
+	for _, sys := range updated.Model.Systems {
+		for i, c := range sys.Containers {
+			if c.ID == "cont-a1" {
+				found = &sys.Containers[i]
+				break
+			}
+		}
+	}
+	if found == nil {
+		t.Fatal("cont-a1 not found in updated model")
+	}
+
+	if found.Name != "Container A1 Refined" {
+		t.Errorf("name: got %q, want %q", found.Name, "Container A1 Refined")
+	}
+	if found.Description != "Refined description" {
+		t.Errorf("description: got %q, want %q", found.Description, "Refined description")
+	}
+	if found.Technology != "Go/Fiber" {
+		t.Errorf("technology: got %q, want %q", found.Technology, "Go/Fiber")
+	}
+
+	// Verify refine-cache was updated
+	cache := loadRefineCache(scope)
+	entry, ok := cache.Entries["cont-a1"]
+	if !ok {
+		t.Fatal("refine-cache should have entry for cont-a1 after accept")
+	}
+	if entry.ContentHash == "" {
+		t.Error("refine-cache entry should have non-empty content_hash")
+	}
+	if entry.RefinedAt == "" {
+		t.Error("refine-cache entry should have non-empty refined_at")
+	}
+	if entry.Container.Name != "Container A1 Refined" {
+		t.Errorf("cached container name: got %q, want %q", entry.Container.Name, "Container A1 Refined")
+	}
+
+	// Other containers should be unchanged
+	for _, sys := range updated.Model.Systems {
+		for _, c := range sys.Containers {
+			if c.ID == "cont-a2" && c.Name != "Container A2" {
+				t.Errorf("cont-a2 should be unchanged, got name %q", c.Name)
+			}
+			if c.ID == "cont-b1" && c.Name != "Container B1" {
+				t.Errorf("cont-b1 should be unchanged, got name %q", c.Name)
+			}
+		}
+	}
+}
+
+func TestRefinePromptBuilderStability(t *testing.T) {
+	cont := Container{
+		ID:          "test-cont",
+		Name:        "Test Container",
+		Description: "A test container",
+		Technology:  "Go",
+		Tags:        []string{"web"},
+		Components: []Component{
+			{ID: "comp-a", Name: "Component A", Description: "Alpha", Technology: "Go"},
+			{ID: "comp-b", Name: "Component B", Description: "Beta", Technology: "Go"},
+		},
+	}
+	rels := []Relationship{
+		{Source: "comp-a", Target: "comp-b", Description: "calls", Technology: "gRPC", Style: "sync"},
+	}
+	otherNames := []string{"System A", "Container X", "Container Y"}
+
+	prompt1 := buildRefinePrompt(otherNames, &cont, rels)
+	prompt2 := buildRefinePrompt(otherNames, &cont, rels)
+
+	if prompt1 == "" {
+		t.Error("buildRefinePrompt returned empty prompt")
+	}
+	if prompt1 != prompt2 {
+		t.Error("buildRefinePrompt is not pure — same inputs produced different outputs")
+	}
+	// Spot-check contents
+	if !strings.Contains(prompt1, "test-cont") {
+		t.Error("prompt should contain the container ID")
+	}
+	if !strings.Contains(prompt1, "System A") {
+		t.Error("prompt should contain otherNames context")
 	}
 }
