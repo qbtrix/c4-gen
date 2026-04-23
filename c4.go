@@ -24,6 +24,12 @@
 //   (no API calls); --accept reads compiled refinements from stdin and merges
 //   into model + cache. buildRefinePrompt extracted as pure helper used by both
 //   live refine and agent-mode prepare path.
+// - Fix 7: Mermaid view format — adds --format=mermaid to 'c4 views'; emits
+//   .md files with graph TB blocks. Level-specific shapes: rectangles for
+//   system context, rounded rects for containers, circles for components.
+//   Node IDs sanitized (hyphens/dots/spaces → underscores); collisions get a
+//   6-char sha hash suffix with a stderr warning. Labels resolved from model;
+//   label quotes escaped to &quot; so names like `API "v2"` don't break syntax.
 package main
 
 import (
@@ -350,8 +356,19 @@ func loadModel(scope string) (*C4Model, error) {
 
 // --- View I/O ---
 
-func saveView(scope, filename string, view *C4View) error {
+// saveView writes a C4View to disk. When format is "json" (default), it writes
+// a .json file with the indented JSON representation. When format is "mermaid",
+// it calls renderMermaidView and writes a .md file (stem unchanged, extension
+// replaced).
+func saveView(scope, filename string, view *C4View, format string, model *C4Model) error {
 	ensureDirs(scope)
+	if format == "mermaid" {
+		mdContent := renderMermaidView(view, model)
+		stem := strings.TrimSuffix(filename, filepath.Ext(filename))
+		path := filepath.Join(viewsDir(scope), stem+".md")
+		return os.WriteFile(path, []byte(mdContent), 0o644)
+	}
+	// Default: JSON
 	data, err := json.MarshalIndent(view, "", "  ")
 	if err != nil {
 		return err
@@ -360,14 +377,178 @@ func saveView(scope, filename string, view *C4View) error {
 	return os.WriteFile(path, data, 0o644)
 }
 
-func saveComponentView(scope, containerID string, view *C4View) error {
+// saveComponentView writes a component-level C4View to disk. Mirrors saveView
+// but targets componentsDir instead of viewsDir.
+func saveComponentView(scope, containerID string, view *C4View, format string, model *C4Model) error {
 	ensureDirs(scope)
+	if format == "mermaid" {
+		mdContent := renderMermaidView(view, model)
+		path := filepath.Join(componentsDir(scope), containerID+".md")
+		return os.WriteFile(path, []byte(mdContent), 0o644)
+	}
 	data, err := json.MarshalIndent(view, "", "  ")
 	if err != nil {
 		return err
 	}
 	path := filepath.Join(componentsDir(scope), containerID+".json")
 	return os.WriteFile(path, data, 0o644)
+}
+
+// --- Mermaid Rendering ---
+
+// sanitizeMermaidID converts a C4 element ID to a valid Mermaid node identifier.
+//
+// Mermaid grammar rules:
+//   - Identifiers cannot contain hyphens (-), dots (.), or spaces.
+//   - Replace each of these characters with an underscore (_).
+//
+// Collision handling (see renderMermaidView): if two original IDs produce the
+// same sanitized form, the caller appends a 6-char SHA-256 hex suffix of the
+// original ID and emits a stderr warning.
+func sanitizeMermaidID(id string) string {
+	r := strings.NewReplacer("-", "_", ".", "_", " ", "_")
+	return r.Replace(id)
+}
+
+// escapeMermaidLabel escapes characters that would break a Mermaid node or
+// edge label wrapped in double quotes.
+//
+//   - Double quotes are replaced with the HTML entity &quot;, which Mermaid
+//     renders as a literal quote inside quoted labels.
+//   - Backslashes are replaced with their HTML entity to avoid Mermaid's
+//     escape-handling ambiguity.
+//
+// Labels come from model element names and relationship descriptions, which
+// are free-form strings, so any character is possible.
+func escapeMermaidLabel(s string) string {
+	r := strings.NewReplacer(`"`, "&quot;", `\`, "&#92;")
+	return r.Replace(s)
+}
+
+// resolveNodeLabel returns the human-readable display name for a C4 element ID
+// by walking the model. Resolution order:
+//  1. People
+//  2. Systems
+//  3. Containers (inside all systems)
+//  4. Components (inside all containers)
+//  5. Fallback: return the id as-is
+func resolveNodeLabel(id string, model *C4Model) string {
+	for _, p := range model.Model.People {
+		if p.ID == id {
+			return p.Name
+		}
+	}
+	for _, s := range model.Model.Systems {
+		if s.ID == id {
+			return s.Name
+		}
+		for _, c := range s.Containers {
+			if c.ID == id {
+				return c.Name
+			}
+			for _, comp := range c.Components {
+				if comp.ID == id {
+					return comp.Name
+				}
+			}
+		}
+	}
+	return id
+}
+
+// renderMermaidView produces a complete Mermaid .md document for the given C4View.
+//
+// Node shape convention (matches the retired c4-to-mermaid.py bridge):
+//   - system context level → id["Label"]   (rectangles)
+//   - container level      → id("Label")   (rounded rectangles)
+//   - component level      → id(("Label")) (circles)
+//
+// ID sanitization is applied via sanitizeMermaidID. When two original IDs
+// collapse to the same sanitized form, the second one gets a "_<6-char-hash>"
+// suffix and a warning is printed to stderr.
+func renderMermaidView(view *C4View, model *C4Model) string {
+	// Determine node shape wrappers based on level.
+	var openShape, closeShape string
+	switch view.Level {
+	case "component":
+		openShape, closeShape = `(("`, `"))`
+	case "container":
+		openShape, closeShape = `("`, `")`
+	default: // "context" and anything else → rectangles
+		openShape, closeShape = `["`, `"]`
+	}
+
+	// Build sanitized ID map — detect collisions.
+	// sanitizedOf maps original id → sanitized id (after collision resolution).
+	sanitizedOf := make(map[string]string, len(view.Elements))
+	// usedSanitized maps sanitized id → first original id that claimed it.
+	usedSanitized := make(map[string]string)
+
+	for _, origID := range view.Elements {
+		base := sanitizeMermaidID(origID)
+		if claimedBy, collision := usedSanitized[base]; collision {
+			// Two IDs collapsed to the same sanitized form.
+			// Append 6-char hash suffix to disambiguate both.
+			fmt.Fprintf(os.Stderr, "warning: mermaid id collision: %q and %q both sanitize to %q — appending hash suffix\n",
+				claimedBy, origID, base)
+
+			// Fix the first claimant if not already fixed.
+			if sanitizedOf[claimedBy] == base {
+				h := sha256.Sum256([]byte(claimedBy))
+				sanitizedOf[claimedBy] = base + "_" + fmt.Sprintf("%x", h[:3])
+			}
+			// Fix the current id.
+			h := sha256.Sum256([]byte(origID))
+			sanitizedOf[origID] = base + "_" + fmt.Sprintf("%x", h[:3])
+		} else {
+			sanitizedOf[origID] = base
+			usedSanitized[base] = origID
+		}
+	}
+
+	var sb strings.Builder
+
+	// Banner + heading
+	sb.WriteString("<!-- GENERATED by c4-gen views --format=mermaid — do not edit -->\n\n")
+	sb.WriteString(fmt.Sprintf("# C4 — %s — %s\n\n", view.Title, view.Level))
+	if view.Description != "" {
+		sb.WriteString(view.Description + "\n\n")
+	}
+
+	// Mermaid block
+	sb.WriteString("```mermaid\n")
+	sb.WriteString("graph TB\n")
+
+	// Emit nodes — escape label quotes so a name like `API "v2"` doesn't
+	// break the surrounding quoted shape wrapper.
+	for _, origID := range view.Elements {
+		safeID := sanitizedOf[origID]
+		label := escapeMermaidLabel(resolveNodeLabel(origID, model))
+		sb.WriteString(fmt.Sprintf("  %s%s%s%s\n", safeID, openShape, label, closeShape))
+	}
+
+	// Emit relationships
+	for _, r := range view.Relationships {
+		// Resolve both endpoints — if not in sanitizedOf (e.g., lifted from
+		// outside the element list), build on-the-fly.
+		srcSafe, ok := sanitizedOf[r.Source]
+		if !ok {
+			srcSafe = sanitizeMermaidID(r.Source)
+		}
+		tgtSafe, ok := sanitizedOf[r.Target]
+		if !ok {
+			tgtSafe = sanitizeMermaidID(r.Target)
+		}
+		label := escapeMermaidLabel(r.Description)
+		if label != "" {
+			sb.WriteString(fmt.Sprintf("  %s -->|\"%s\"| %s\n", srcSafe, label, tgtSafe))
+		} else {
+			sb.WriteString(fmt.Sprintf("  %s --> %s\n", srcSafe, tgtSafe))
+		}
+	}
+
+	sb.WriteString("```\n")
+	return sb.String()
 }
 
 // --- Cache I/O ---
@@ -1616,7 +1797,9 @@ func buildElementParentMap(model *C4Model) (elementToSystem map[string]string, e
 }
 
 // generateViews creates level-specific view files from the master model.
-func generateViews(scope string, model *C4Model) (int, error) {
+// format must be "json" (default) or "mermaid". JSON emits .json files with
+// the existing schema; mermaid emits .md files with graph TB Mermaid blocks.
+func generateViews(scope string, model *C4Model, format string) (int, error) {
 	viewCount := 0
 
 	// System Context view
@@ -1672,7 +1855,7 @@ func generateViews(scope string, model *C4Model) (int, error) {
 		})
 	}
 
-	if err := saveView(scope, "system-context.json", contextView); err != nil {
+	if err := saveView(scope, "system-context.json", contextView, format, model); err != nil {
 		return viewCount, err
 	}
 	viewCount++
@@ -1727,7 +1910,7 @@ func generateViews(scope string, model *C4Model) (int, error) {
 		})
 	}
 
-	if err := saveView(scope, "containers.json", containerView); err != nil {
+	if err := saveView(scope, "containers.json", containerView, format, model); err != nil {
 		return viewCount, err
 	}
 	viewCount++
@@ -1766,7 +1949,7 @@ func generateViews(scope string, model *C4Model) (int, error) {
 				}
 			}
 
-			if err := saveComponentView(scope, c.ID, compView); err != nil {
+			if err := saveComponentView(scope, c.ID, compView, format, model); err != nil {
 				return viewCount, err
 			}
 			viewCount++
@@ -2591,26 +2774,35 @@ func cmdRefine(args []string) {
 func cmdViews(args []string) {
 	scope := flagStr(args, "--scope", "default")
 	jsonOut := flagBool(args, "--json")
+	format := flagStr(args, "--format", "json")
+
+	if format != "json" && format != "mermaid" {
+		fatal("--format must be 'json' or 'mermaid', got %q", format)
+	}
 
 	model, err := loadModel(scope)
 	if err != nil {
 		fatal("No model found for scope %q. Run 'c4 scan' first. (%v)", scope, err)
 	}
 
-	viewCount, err := generateViews(scope, model)
+	viewCount, err := generateViews(scope, model, format)
 	if err != nil {
 		fatal("Failed to generate views: %v", err)
 	}
 
 	if jsonOut {
 		printJSON(map[string]any{
-			"scope": scope,
-			"views": viewCount,
-			"path":  viewsDir(scope),
+			"scope":  scope,
+			"views":  viewCount,
+			"path":   viewsDir(scope),
+			"format": format,
 		})
 	} else {
 		fmt.Printf("Generated %d views for scope: %s\n", viewCount, scope)
 		fmt.Printf("Views saved to: %s\n", viewsDir(scope))
+		if format == "mermaid" {
+			fmt.Println("Format: mermaid (.md files)")
+		}
 	}
 }
 

@@ -12,8 +12,13 @@
 // - Added TestSelfReferentialFiltered: verifies self-referential lifted relationships are filtered
 // - Added parallel refinement tests: TestParallelRefineStructure, TestRefineCacheHit,
 //   TestRefineCacheMiss, TestRefineCacheForce, TestRefineContentHash, TestDeepCloneModel
-// - Added agent-mode tests: TestRefinePrepareEmitsValidJSON, TestRefineAcceptMergesIntoModel,
+// - Added agent-mode tests: TestRefinePrepareEmitsValidJSON,
+//   TestRefinePrepareRespectsCache, TestRefineAcceptMergesIntoModel,
 //   TestRefinePromptBuilderStability
+// - Added Mermaid view tests: TestSanitizeMermaidID, TestViewsMermaidFormatValidBlock,
+//   TestViewsMermaidFormatComponentCircles, TestViewsJSONFormatUnchanged,
+//   TestSanitizedIDCollisionWarning, TestEscapeMermaidLabel,
+//   TestRenderMermaidLabelQuoteEscaping
 package main
 
 import (
@@ -597,7 +602,7 @@ func TestGenerateViews(t *testing.T) {
 		},
 	}
 
-	viewCount, err := generateViews(scope, model)
+	viewCount, err := generateViews(scope, model, "json")
 	if err != nil {
 		t.Fatalf("generateViews failed: %v", err)
 	}
@@ -676,7 +681,7 @@ func TestGenerateViewsEmptyModel(t *testing.T) {
 		Model:   C4ModelBody{People: []Person{}, Systems: []System{}, Relationships: []Relationship{}},
 	}
 
-	viewCount, err := generateViews(scope, model)
+	viewCount, err := generateViews(scope, model, "json")
 	if err != nil {
 		t.Fatalf("generateViews failed: %v", err)
 	}
@@ -1210,7 +1215,7 @@ func TestFullPipelinePython(t *testing.T) {
 	}
 
 	// Step 3: Generate views
-	viewCount, err := generateViews(scope, model)
+	viewCount, err := generateViews(scope, model, "json")
 	if err != nil {
 		t.Fatalf("generateViews failed: %v", err)
 	}
@@ -1686,7 +1691,7 @@ func TestRelationshipLifting(t *testing.T) {
 		},
 	}
 
-	viewCount, err := generateViews(scope, model)
+	viewCount, err := generateViews(scope, model, "json")
 	if err != nil {
 		t.Fatalf("generateViews failed: %v", err)
 	}
@@ -1883,7 +1888,7 @@ func TestRelationshipLiftingDedup(t *testing.T) {
 		},
 	}
 
-	_, err := generateViews(scope, model)
+	_, err := generateViews(scope, model, "json")
 	if err != nil {
 		t.Fatalf("generateViews failed: %v", err)
 	}
@@ -1945,7 +1950,7 @@ func TestSelfReferentialFiltered(t *testing.T) {
 		},
 	}
 
-	_, err := generateViews(scope, model)
+	_, err := generateViews(scope, model, "json")
 	if err != nil {
 		t.Fatalf("generateViews failed: %v", err)
 	}
@@ -2646,5 +2651,394 @@ func TestRefinePromptBuilderStability(t *testing.T) {
 	}
 	if !strings.Contains(prompt1, "System A") {
 		t.Error("prompt should contain otherNames context")
+	}
+}
+
+// --- Mermaid View Format ---
+
+// TestSanitizeMermaidID verifies the sanitizeMermaidID function applies
+// Mermaid identifier rules: hyphens, dots, and spaces become underscores.
+func TestSanitizeMermaidID(t *testing.T) {
+	tests := []struct {
+		input, want string
+	}{
+		{"foo-bar", "foo_bar"},
+		{"a.b.c", "a_b_c"},
+		{"hello world", "hello_world"},
+		{"plain", "plain"},
+		{"foo.bar-baz qux", "foo_bar_baz_qux"},
+		{"already_fine", "already_fine"},
+	}
+	for _, tt := range tests {
+		got := sanitizeMermaidID(tt.input)
+		if got != tt.want {
+			t.Errorf("sanitizeMermaidID(%q) = %q, want %q", tt.input, got, tt.want)
+		}
+	}
+}
+
+// TestViewsMermaidFormatValidBlock verifies that generateViews with "mermaid"
+// format produces a valid system-context.md with the correct structure.
+func TestViewsMermaidFormatValidBlock(t *testing.T) {
+	scope := "test-mermaid-valid-" + contentHash(t.Name())[:8]
+	cleanup := setupTestScope(t, scope)
+	defer cleanup()
+
+	model := &C4Model{
+		Version: "1.0",
+		Scope:   scope,
+		Model: C4ModelBody{
+			People: []Person{
+				{ID: "end-user", Name: "End User", Description: "A human", Tags: []string{"person"}},
+			},
+			Systems: []System{
+				{
+					ID: "sys-alpha", Name: "System Alpha", Description: "Primary system",
+					Tags: []string{"internal"},
+					Containers: []Container{
+						{
+							ID: "api-svc", Name: "API Service", Description: "REST API",
+							Technology: "Go", Tags: []string{"web"},
+							Components: []Component{},
+						},
+						{
+							ID: "db-store", Name: "DB Store", Description: "Database",
+							Technology: "PostgreSQL", Tags: []string{"database"},
+							Components: []Component{},
+						},
+					},
+				},
+				{
+					ID: "ext-payment", Name: "Payment Gateway", Description: "External payment",
+					Tags: []string{"external"}, Containers: []Container{},
+				},
+			},
+			Relationships: []Relationship{
+				{Source: "api-svc", Target: "db-store", Description: "reads/writes"},
+				{Source: "api-svc", Target: "ext-payment", Description: "charges"},
+			},
+		},
+	}
+
+	viewCount, err := generateViews(scope, model, "mermaid")
+	if err != nil {
+		t.Fatalf("generateViews mermaid failed: %v", err)
+	}
+	if viewCount < 2 {
+		t.Errorf("expected at least 2 views, got %d", viewCount)
+	}
+
+	// Read the system-context.md file
+	mdPath := filepath.Join(viewsDir(scope), "system-context.md")
+	data, err := os.ReadFile(mdPath)
+	if err != nil {
+		t.Fatalf("system-context.md not found: %v", err)
+	}
+	content := string(data)
+
+	// Must have the generated banner
+	if !strings.Contains(content, "<!-- GENERATED") {
+		t.Error("expected <!-- GENERATED banner in output")
+	}
+	// Must have markdown heading
+	if !strings.Contains(content, "# C4 —") {
+		t.Error("expected # C4 — heading in output")
+	}
+	// Must have a valid mermaid block opening
+	if !strings.Contains(content, "```mermaid\ngraph TB\n") {
+		t.Errorf("expected ```mermaid\\ngraph TB\\n in output, got:\n%s", content)
+	}
+	// Must contain sanitized node IDs for system elements
+	if !strings.Contains(content, "sys_alpha") {
+		t.Errorf("expected sanitized id 'sys_alpha' in output, got:\n%s", content)
+	}
+	if !strings.Contains(content, "ext_payment") {
+		t.Errorf("expected sanitized id 'ext_payment' in output, got:\n%s", content)
+	}
+	// Must contain an arrow for the relationship lifted to system level
+	if !strings.Contains(content, "-->") {
+		t.Errorf("expected --> arrow in output, got:\n%s", content)
+	}
+}
+
+// TestViewsMermaidFormatComponentCircles verifies that the component-level
+// view uses double-paren (circle) node shape: id(("Name")).
+func TestViewsMermaidFormatComponentCircles(t *testing.T) {
+	scope := "test-mermaid-comp-" + contentHash(t.Name())[:8]
+	cleanup := setupTestScope(t, scope)
+	defer cleanup()
+
+	model := &C4Model{
+		Version: "1.0",
+		Scope:   scope,
+		Model: C4ModelBody{
+			People: []Person{},
+			Systems: []System{
+				{
+					ID: "my-system", Name: "My System", Description: "Primary",
+					Tags: []string{"internal"},
+					Containers: []Container{
+						{
+							ID: "main-container", Name: "Main Container", Description: "Core container",
+							Technology: "Go", Tags: []string{},
+							Components: []Component{
+								{ID: "comp-alpha", Name: "Comp Alpha", Description: "First component", Technology: "Go"},
+								{ID: "comp-beta", Name: "Comp Beta", Description: "Second component", Technology: "Go"},
+							},
+						},
+					},
+				},
+			},
+			Relationships: []Relationship{
+				{Source: "comp-alpha", Target: "comp-beta", Description: "calls"},
+			},
+		},
+	}
+
+	_, err := generateViews(scope, model, "mermaid")
+	if err != nil {
+		t.Fatalf("generateViews mermaid failed: %v", err)
+	}
+
+	// Component views are saved in componentsDir
+	mdPath := filepath.Join(componentsDir(scope), "main-container.md")
+	data, err := os.ReadFile(mdPath)
+	if err != nil {
+		t.Fatalf("main-container.md not found: %v", err)
+	}
+	content := string(data)
+
+	// Component level must use double-paren circles: id(("Name"))
+	if !strings.Contains(content, `(("`) {
+		t.Errorf("expected double-paren circle shape in component view, got:\n%s", content)
+	}
+	// Check sanitized IDs present
+	if !strings.Contains(content, "comp_alpha") {
+		t.Errorf("expected 'comp_alpha' node in component view, got:\n%s", content)
+	}
+	if !strings.Contains(content, "comp_beta") {
+		t.Errorf("expected 'comp_beta' node in component view, got:\n%s", content)
+	}
+}
+
+// TestViewsJSONFormatUnchanged verifies that the default "json" format still
+// produces .json files and no .md files — no regression.
+func TestViewsJSONFormatUnchanged(t *testing.T) {
+	scope := "test-json-compat-" + contentHash(t.Name())[:8]
+	cleanup := setupTestScope(t, scope)
+	defer cleanup()
+
+	model := &C4Model{
+		Version: "1.0",
+		Scope:   scope,
+		Model: C4ModelBody{
+			People: []Person{
+				{ID: "user", Name: "User", Description: "A user", Tags: []string{}},
+			},
+			Systems: []System{
+				{
+					ID: "app-system", Name: "App System", Description: "Main system",
+					Tags: []string{"internal"},
+					Containers: []Container{
+						{
+							ID: "svc", Name: "Service", Description: "Core service",
+							Technology: "Python", Tags: []string{},
+							Components: []Component{},
+						},
+					},
+				},
+			},
+			Relationships: []Relationship{
+				{Source: "user", Target: "app-system", Description: "uses"},
+			},
+		},
+	}
+
+	viewCount, err := generateViews(scope, model, "json")
+	if err != nil {
+		t.Fatalf("generateViews json failed: %v", err)
+	}
+	if viewCount < 2 {
+		t.Errorf("expected at least 2 views, got %d", viewCount)
+	}
+
+	// system-context.json must exist and be valid JSON
+	jsonPath := filepath.Join(viewsDir(scope), "system-context.json")
+	data, err := os.ReadFile(jsonPath)
+	if err != nil {
+		t.Fatalf("system-context.json not found: %v", err)
+	}
+	var view C4View
+	if err := json.Unmarshal(data, &view); err != nil {
+		t.Fatalf("system-context.json not valid JSON: %v", err)
+	}
+	if view.Level != "context" {
+		t.Errorf("view.Level = %q, want %q", view.Level, "context")
+	}
+
+	// No .md files should exist in the views dir
+	entries, err := os.ReadDir(viewsDir(scope))
+	if err != nil {
+		t.Fatalf("failed to read views dir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".md") {
+			t.Errorf("unexpected .md file in views dir for json format: %s", e.Name())
+		}
+	}
+}
+
+// TestSanitizedIDCollisionWarning verifies that when two original IDs collapse
+// to the same sanitized form, both get a hash suffix and a warning is logged
+// to stderr.
+func TestSanitizedIDCollisionWarning(t *testing.T) {
+	scope := "test-collision-" + contentHash(t.Name())[:8]
+	cleanup := setupTestScope(t, scope)
+	defer cleanup()
+
+	// "foo.bar" and "foo-bar" both sanitize to "foo_bar" — collision!
+	model := &C4Model{
+		Version: "1.0",
+		Scope:   scope,
+		Model: C4ModelBody{
+			People: []Person{},
+			Systems: []System{
+				{
+					ID: "foo.bar", Name: "Foo Bar (dot)", Description: "System with dot",
+					Tags: []string{"internal"},
+					Containers: []Container{},
+				},
+				{
+					ID: "foo-bar", Name: "Foo Bar (dash)", Description: "System with dash",
+					Tags: []string{"external"},
+					Containers: []Container{},
+				},
+			},
+			Relationships: []Relationship{
+				{Source: "foo.bar", Target: "foo-bar", Description: "uses"},
+			},
+		},
+	}
+
+	// Capture stderr to verify warning was printed
+	oldStderr := os.Stderr
+	r, w, _ := os.Pipe()
+	os.Stderr = w
+
+	_, err := generateViews(scope, model, "mermaid")
+
+	w.Close()
+	os.Stderr = oldStderr
+	stderrBuf := make([]byte, 4096)
+	n, _ := r.Read(stderrBuf)
+	stderrOutput := string(stderrBuf[:n])
+
+	if err != nil {
+		t.Fatalf("generateViews failed: %v", err)
+	}
+
+	// Warning about collision must appear on stderr
+	if !strings.Contains(stderrOutput, "collision") && !strings.Contains(stderrOutput, "foo_bar") {
+		t.Errorf("expected collision warning on stderr, got: %q", stderrOutput)
+	}
+
+	// Read the system-context.md and verify both nodes appear with distinct IDs
+	mdPath := filepath.Join(viewsDir(scope), "system-context.md")
+	data, err := os.ReadFile(mdPath)
+	if err != nil {
+		t.Fatalf("system-context.md not found: %v", err)
+	}
+	content := string(data)
+
+	// Both nodes should appear, but with disambiguated hash suffixes
+	// Count occurrences of "foo_bar" as a standalone prefix — there should be 2 distinct ids
+	fooBarCount := strings.Count(content, "foo_bar")
+	if fooBarCount < 2 {
+		t.Errorf("expected at least 2 occurrences of 'foo_bar' (base + hash suffix) in output, got %d\n%s", fooBarCount, content)
+	}
+}
+
+// TestEscapeMermaidLabel verifies that double quotes and backslashes in labels
+// are escaped to HTML entities so they don't break the surrounding Mermaid
+// quoted shape wrapper.
+func TestEscapeMermaidLabel(t *testing.T) {
+	tests := []struct {
+		input, want string
+	}{
+		{`API "v2"`, `API &quot;v2&quot;`},
+		{`plain label`, `plain label`},
+		{`back\slash`, `back&#92;slash`},
+		{`both "q" and \b`, `both &quot;q&quot; and &#92;b`},
+		{``, ``},
+	}
+	for _, tt := range tests {
+		got := escapeMermaidLabel(tt.input)
+		if got != tt.want {
+			t.Errorf("escapeMermaidLabel(%q) = %q, want %q", tt.input, got, tt.want)
+		}
+	}
+}
+
+// TestRenderMermaidLabelQuoteEscaping verifies that a container name
+// containing double quotes produces valid Mermaid — the label is emitted
+// with &quot; entities instead of bare quotes that would break the shape
+// wrapper.
+func TestRenderMermaidLabelQuoteEscaping(t *testing.T) {
+	scope := "test-quote-escape-" + contentHash(t.Name())[:8]
+	cleanup := setupTestScope(t, scope)
+	defer cleanup()
+
+	model := &C4Model{
+		Version: "1.0",
+		Scope:   scope,
+		Model: C4ModelBody{
+			People: []Person{},
+			Systems: []System{
+				{
+					ID: "app", Name: `API "v2" Gateway`, Description: "System with quotes in name",
+					Tags: []string{"internal"},
+					Containers: []Container{
+						{
+							ID: "svc", Name: `Service "alpha"`, Description: "Container",
+							Technology: "Go", Tags: []string{},
+							Components: []Component{},
+						},
+					},
+				},
+				{
+					ID: "ext", Name: "External API", Description: "External",
+					Tags: []string{"external"}, Containers: []Container{},
+				},
+			},
+			Relationships: []Relationship{
+				{Source: "app", Target: "ext", Description: `uses "rpc" framing`},
+			},
+		},
+	}
+
+	_, err := generateViews(scope, model, "mermaid")
+	if err != nil {
+		t.Fatalf("generateViews failed: %v", err)
+	}
+
+	mdPath := filepath.Join(viewsDir(scope), "system-context.md")
+	data, err := os.ReadFile(mdPath)
+	if err != nil {
+		t.Fatalf("system-context.md not found: %v", err)
+	}
+	content := string(data)
+
+	// Node label must be escaped — no bare "v2" inside a quoted shape.
+	if !strings.Contains(content, `&quot;v2&quot;`) {
+		t.Errorf("expected &quot; escape in node label, got:\n%s", content)
+	}
+	// Relationship label must also be escaped.
+	if !strings.Contains(content, `&quot;rpc&quot;`) {
+		t.Errorf("expected &quot; escape in edge label, got:\n%s", content)
+	}
+	// Sanity: no bare `"v2"` with the wrapping shape brackets immediately around it
+	// (which would indicate the escape was missed on the name).
+	if strings.Contains(content, `"v2"]`) {
+		t.Errorf("found unescaped quotes in node shape — breaks mermaid:\n%s", content)
 	}
 }

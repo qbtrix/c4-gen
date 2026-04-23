@@ -1,13 +1,5 @@
-# Binary
+# Compiled binary (produced by `go build -o c4 .`)
 c4
-*.exe
-
-# OS
+c4-gen
+# OS cruft
 .DS_Store
-Thumbs.db
-
-# IDE
-.idea/
-.vscode/
-*.swp
-*.swo
