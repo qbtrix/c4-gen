@@ -1,0 +1,183 @@
+{
+  "scope": "c4-gen",
+  "generated_at": "2026-04-24T03:18:33+00:00",
+  "last_indexed_sha": "76f690fbf30de1783b6f44aa5162775858bac838",
+  "article_count": 2,
+  "skipped": [],
+  "by_category": {
+    "architecture": [
+      "c4-architecture-diagram-generator-core-engine",
+      "c4-architecture-generator-test-suite"
+    ],
+    "cli": [
+      "c4-architecture-diagram-generator-core-engine",
+      "c4-architecture-generator-test-suite"
+    ],
+    "diagrams": [
+      "c4-architecture-diagram-generator-core-engine",
+      "c4-architecture-generator-test-suite"
+    ],
+    "knowledge-base": [
+      "c4-architecture-diagram-generator-core-engine"
+    ],
+    "test": [
+      "c4-architecture-generator-test-suite"
+    ],
+    "testing": [
+      "c4-architecture-generator-test-suite"
+    ]
+  },
+  "concepts_index": {
+    "agent mode prepare/accept": [
+      "c4-architecture-diagram-generator-core-engine",
+      "c4-architecture-generator-test-suite"
+    ],
+    "relationship lifting": [
+      "c4-architecture-diagram-generator-core-engine",
+      "c4-architecture-generator-test-suite"
+    ],
+    "C4 model": [
+      "c4-architecture-diagram-generator-core-engine"
+    ],
+    "Docker Compose detection": [
+      "c4-architecture-generator-test-suite"
+    ],
+    "Go AST parsing": [
+      "c4-architecture-generator-test-suite"
+    ],
+    "ID collision resolution": [
+      "c4-architecture-generator-test-suite"
+    ],
+    "ID deduplication": [
+      "c4-architecture-diagram-generator-core-engine"
+    ],
+    "LLM refinement": [
+      "c4-architecture-diagram-generator-core-engine"
+    ],
+    "Mermaid ID sanitization": [
+      "c4-architecture-generator-test-suite"
+    ],
+    "Mermaid diagram": [
+      "c4-architecture-diagram-generator-core-engine"
+    ],
+    "Structurizr-compatible JSON": [
+      "c4-architecture-diagram-generator-core-engine"
+    ],
+    "async relationship detection": [
+      "c4-architecture-diagram-generator-core-engine"
+    ],
+    "async relationship tagging": [
+      "c4-architecture-generator-test-suite"
+    ],
+    "content hash caching": [
+      "c4-architecture-diagram-generator-core-engine"
+    ],
+    "framework pattern detection": [
+      "c4-architecture-diagram-generator-core-engine"
+    ],
+    "full pipeline test": [
+      "c4-architecture-generator-test-suite"
+    ],
+    "goroutine worker pool": [
+      "c4-architecture-diagram-generator-core-engine"
+    ],
+    "heuristic AST scan": [
+      "c4-architecture-diagram-generator-core-engine"
+    ],
+    "heuristic scan testing": [
+      "c4-architecture-generator-test-suite"
+    ],
+    "incremental rebuild": [
+      "c4-architecture-diagram-generator-core-engine"
+    ],
+    "incremental rebuild cache": [
+      "c4-architecture-generator-test-suite"
+    ],
+    "kb_article linking": [
+      "c4-architecture-diagram-generator-core-engine"
+    ],
+    "label escaping": [
+      "c4-architecture-generator-test-suite"
+    ],
+    "parallel LLM refinement": [
+      "c4-architecture-generator-test-suite"
+    ],
+    "refine cache hit/miss": [
+      "c4-architecture-generator-test-suite"
+    ],
+    "scope-based storage": [
+      "c4-architecture-diagram-generator-core-engine"
+    ],
+    "temporary directory isolation": [
+      "c4-architecture-generator-test-suite"
+    ],
+    "test fixtures": [
+      "c4-architecture-generator-test-suite"
+    ]
+  },
+  "articles": {
+    "c4-architecture-diagram-generator-core-engine": {
+      "title": "C4 Architecture Diagram Generator — Core Engine",
+      "summary": "Single-file Go tool that converts a source code repository into a C4 model (people, systems, containers, components) using heuristic AST scanning and optional LLM refinement. Produces level-specific views in both JSON and Mermaid formats, stored under ~/.knowledge-base/{scope}/c4/.",
+      "categories": [
+        "architecture",
+        "cli",
+        "diagrams",
+        "knowledge-base"
+      ],
+      "concepts": [
+        "C4 model",
+        "heuristic AST scan",
+        "LLM refinement",
+        "Mermaid diagram",
+        "goroutine worker pool",
+        "content hash caching",
+        "relationship lifting",
+        "ID deduplication",
+        "agent mode prepare/accept",
+        "Structurizr-compatible JSON",
+        "kb_article linking",
+        "incremental rebuild",
+        "async relationship detection",
+        "framework pattern detection",
+        "scope-based storage"
+      ],
+      "word_count": 873,
+      "compiled_at": "2026-04-23T17:27:59Z",
+      "audience": "human",
+      "depth": "deep"
+    },
+    "c4-architecture-generator-test-suite": {
+      "title": "C4 Architecture Generator — Test Suite",
+      "summary": "Comprehensive test suite for the c4-gen tool covering heuristic scanning, model assembly, view generation, LLM refinement caching, agent-mode prepare/accept, Mermaid rendering, and KB article linking. Tests are organized around the full pipeline — from raw source directories through to saved view files — using temporary directories and mock fixtures.",
+      "categories": [
+        "testing",
+        "architecture",
+        "diagrams",
+        "cli",
+        "test"
+      ],
+      "concepts": [
+        "test fixtures",
+        "temporary directory isolation",
+        "heuristic scan testing",
+        "incremental rebuild cache",
+        "ID collision resolution",
+        "relationship lifting",
+        "async relationship tagging",
+        "parallel LLM refinement",
+        "refine cache hit/miss",
+        "agent mode prepare/accept",
+        "Mermaid ID sanitization",
+        "label escaping",
+        "full pipeline test",
+        "Docker Compose detection",
+        "Go AST parsing"
+      ],
+      "word_count": 883,
+      "compiled_at": "2026-04-23T17:27:59Z",
+      "audience": "human",
+      "depth": "deep"
+    }
+  }
+}
