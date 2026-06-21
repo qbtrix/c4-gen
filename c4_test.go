@@ -19,6 +19,9 @@
 //   TestViewsMermaidFormatComponentCircles, TestViewsJSONFormatUnchanged,
 //   TestSanitizedIDCollisionWarning, TestEscapeMermaidLabel,
 //   TestRenderMermaidLabelQuoteEscaping
+// - Added authored guard tests: TestShouldSkipScan (unit tests for the pure
+//   helper), TestAuthoredModelPreservedWithoutForce,
+//   TestAuthoredModelOverwrittenWithForce
 package main
 
 import (
@@ -3040,5 +3043,182 @@ func TestRenderMermaidLabelQuoteEscaping(t *testing.T) {
 	// (which would indicate the escape was missed on the name).
 	if strings.Contains(content, `"v2"]`) {
 		t.Errorf("found unescaped quotes in node shape — breaks mermaid:\n%s", content)
+	}
+}
+
+// --- Authored Model Guard (Fix 8) ---
+
+// TestShouldSkipScan verifies the pure shouldSkipScan helper under all
+// meaningful input combinations without touching a real scan.
+func TestShouldSkipScan(t *testing.T) {
+	scope := "test-skip-scan-" + contentHash(t.Name())[:8]
+	cleanup := setupTestScope(t, scope)
+	defer cleanup()
+
+	// Case 1: no model.json present — should NOT skip regardless of force.
+	if shouldSkipScan(scope, false) {
+		t.Error("shouldSkipScan: expected false when no model.json exists (force=false)")
+	}
+	if shouldSkipScan(scope, true) {
+		t.Error("shouldSkipScan: expected false when no model.json exists (force=true)")
+	}
+
+	// Case 2: model.json exists but authored:false — should NOT skip.
+	notAuthored := &C4Model{
+		Version:    "1.0",
+		Scope:      scope,
+		SourcePath: "/tmp/test",
+		Authored:   false,
+	}
+	if err := saveModel(scope, notAuthored); err != nil {
+		t.Fatalf("saveModel failed: %v", err)
+	}
+	if shouldSkipScan(scope, false) {
+		t.Error("shouldSkipScan: expected false when authored:false")
+	}
+
+	// Case 3: model.json exists with authored:true, force=false — MUST skip.
+	authored := &C4Model{
+		Version:    "1.0",
+		Scope:      scope,
+		SourcePath: "/tmp/test",
+		Authored:   true,
+	}
+	if err := saveModel(scope, authored); err != nil {
+		t.Fatalf("saveModel failed: %v", err)
+	}
+	if !shouldSkipScan(scope, false) {
+		t.Error("shouldSkipScan: expected true when authored:true and force=false")
+	}
+
+	// Case 4: authored:true but force=true — should NOT skip.
+	if shouldSkipScan(scope, true) {
+		t.Error("shouldSkipScan: expected false when authored:true and force=true (--force overrides)")
+	}
+
+	// Case 5: corrupt JSON in model.json — should NOT skip (fail open, proceed with scan).
+	if err := os.WriteFile(modelPath(scope), []byte("{invalid json}"), 0o644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	if shouldSkipScan(scope, false) {
+		t.Error("shouldSkipScan: expected false when model.json is corrupt")
+	}
+}
+
+// TestAuthoredModelPreservedWithoutForce writes an authored:true model.json,
+// runs cmdScan without --force, and asserts the file is unchanged on disk.
+func TestAuthoredModelPreservedWithoutForce(t *testing.T) {
+	scope := "test-authored-guard-" + contentHash(t.Name())[:8]
+	cleanup := setupTestScope(t, scope)
+	defer cleanup()
+
+	// Write a hand-authored model.json with a distinctive sentinel value.
+	authored := &C4Model{
+		Version:     "hand",
+		Scope:       scope,
+		GeneratedAt: "authored-sentinel",
+		SourcePath:  "/hand/authored",
+		Authored:    true,
+		Model: C4ModelBody{
+			People:        []Person{{ID: "hand-user", Name: "Hand User", Description: "authored"}},
+			Systems:       []System{},
+			Relationships: []Relationship{},
+		},
+	}
+	if err := saveModel(scope, authored); err != nil {
+		t.Fatalf("saveModel failed: %v", err)
+	}
+
+	// Capture file contents before calling cmdScan.
+	beforeBytes, err := os.ReadFile(modelPath(scope))
+	if err != nil {
+		t.Fatalf("ReadFile before scan failed: %v", err)
+	}
+
+	// Redirect stderr so the guard message doesn't pollute test output.
+	origStderr := os.Stderr
+	r, w, _ := os.Pipe()
+	os.Stderr = w
+
+	// Run cmdScan without --force. The source path is the temp scope dir itself;
+	// it exists as a directory, so the path check passes if we do get past the guard.
+	// The guard should fire before any FS work and return early.
+	cmdScan([]string{scopeDir(scope), "--scope", scope})
+
+	w.Close()
+	os.Stderr = origStderr
+	var stderrBuf bytes.Buffer
+	io.Copy(&stderrBuf, r)
+	stderrOut := stderrBuf.String()
+
+	// The skip message must appear on stderr.
+	if !strings.Contains(stderrOut, "authored:true") {
+		t.Errorf("expected authored:true skip message on stderr, got: %q", stderrOut)
+	}
+	if !strings.Contains(stderrOut, "skipping scan") {
+		t.Errorf("expected 'skipping scan' in stderr message, got: %q", stderrOut)
+	}
+
+	// The file on disk must be byte-for-byte identical to what we wrote.
+	afterBytes, err := os.ReadFile(modelPath(scope))
+	if err != nil {
+		t.Fatalf("ReadFile after scan failed: %v", err)
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Errorf("authored model.json was modified by cmdScan — expected no change.\nBefore: %s\nAfter:  %s", beforeBytes, afterBytes)
+	}
+}
+
+// TestAuthoredModelOverwrittenWithForce writes an authored:true model.json,
+// runs cmdScan with --force, and asserts the file WAS replaced.
+func TestAuthoredModelOverwrittenWithForce(t *testing.T) {
+	scope := "test-authored-force-" + contentHash(t.Name())[:8]
+	cleanup := setupTestScope(t, scope)
+	defer cleanup()
+
+	// Write a hand-authored model.json.
+	authored := &C4Model{
+		Version:     "hand",
+		Scope:       scope,
+		GeneratedAt: "authored-sentinel",
+		SourcePath:  "/hand/authored",
+		Authored:    true,
+		Model: C4ModelBody{
+			People:        []Person{{ID: "hand-user", Name: "Hand User", Description: "authored"}},
+			Systems:       []System{},
+			Relationships: []Relationship{},
+		},
+	}
+	if err := saveModel(scope, authored); err != nil {
+		t.Fatalf("saveModel failed: %v", err)
+	}
+
+	// Create a real source directory with at least one Go file so the scan
+	// produces a non-empty result and clearly overwrites the sentinel data.
+	srcDir := t.TempDir()
+	os.WriteFile(filepath.Join(srcDir, "main.go"), []byte(`package main
+
+import "fmt"
+
+func main() { fmt.Println("hello") }
+`), 0o644)
+
+	// Run cmdScan with --force.
+	cmdScan([]string{srcDir, "--scope", scope, "--force"})
+
+	// Load the model that was written.
+	loaded, err := loadModel(scope)
+	if err != nil {
+		t.Fatalf("loadModel after force-scan failed: %v", err)
+	}
+
+	// The sentinel version must be gone — scan writes version "1.0".
+	if loaded.Version == "hand" {
+		t.Error("--force did not overwrite the authored model: version still 'hand'")
+	}
+	// The authored flag must NOT be set on the freshly scanned model (scan
+	// builds a new C4Model from scratch, which naturally has Authored:false).
+	if loaded.Authored {
+		t.Error("freshly scanned model should have authored:false, but got authored:true")
 	}
 }

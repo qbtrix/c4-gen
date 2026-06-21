@@ -30,6 +30,10 @@
 //   Node IDs sanitized (hyphens/dots/spaces → underscores); collisions get a
 //   6-char sha hash suffix with a stderr warning. Labels resolved from model;
 //   label quotes escaped to &quot; so names like `API "v2"` don't break syntax.
+// - Fix 8: Authored model guard — C4Model gains an `authored` bool field
+//   (omitempty). When model.json carries authored:true, `c4 scan` skips the
+//   overwrite and exits 0 so downstream steps (views, link) run on the
+//   hand-authored model unchanged. Use --force to override the guard.
 package main
 
 import (
@@ -64,11 +68,12 @@ const (
 
 // C4Model is the master model containing all elements and relationships.
 type C4Model struct {
-	Version    string       `json:"version"`
-	Scope      string       `json:"scope"`
+	Version     string      `json:"version"`
+	Scope       string      `json:"scope"`
 	GeneratedAt string      `json:"generated_at"`
-	SourcePath string       `json:"source_path"`
-	Model      C4ModelBody  `json:"model"`
+	SourcePath  string      `json:"source_path"`
+	Authored    bool        `json:"authored,omitempty"`
+	Model       C4ModelBody `json:"model"`
 }
 
 // C4ModelBody holds people, systems, and relationships.
@@ -2611,14 +2616,40 @@ func linkKBArticles(model *C4Model, scope string) int {
 
 // --- CLI Commands ---
 
+// shouldSkipScan returns true when the on-disk model.json for scope carries
+// authored:true and force is false. It is a pure, testable helper — it reads
+// from disk but never writes.
+func shouldSkipScan(scope string, force bool) bool {
+	if force {
+		return false
+	}
+	data, err := os.ReadFile(modelPath(scope))
+	if err != nil {
+		// Missing file — no authored model to protect.
+		return false
+	}
+	var existing C4Model
+	if err := json.Unmarshal(data, &existing); err != nil {
+		// Corrupt file — proceed with normal scan.
+		return false
+	}
+	return existing.Authored
+}
+
 func cmdScan(args []string) {
 	if len(args) < 1 {
-		fatal("Usage: c4 scan <path> [--scope NAME] [--json]")
+		fatal("Usage: c4 scan <path> [--scope NAME] [--json] [--force]")
 	}
 
 	path := args[0]
 	scope := flagStr(args, "--scope", filepath.Base(path))
 	jsonOut := flagBool(args, "--json")
+	force := flagBool(args, "--force")
+
+	if shouldSkipScan(scope, force) {
+		fmt.Fprintf(os.Stderr, "c4 scan: scope %q is marked authored:true — skipping scan to preserve the hand-authored model (use --force to override).\n", scope)
+		return
+	}
 
 	absPath, err := filepath.Abs(path)
 	if err != nil {

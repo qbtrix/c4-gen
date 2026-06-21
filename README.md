@@ -52,7 +52,7 @@ c4 stats --scope myapp
 | `--format json\|mermaid` | Output format for `views` | `json` |
 | `--json` | Machine-readable JSON for other commands | off |
 | `--model MODEL` | LLM model for refinement | `claude-haiku-4-5-20251001` |
-| `--force` | Bypass refine cache | off |
+| `--force` | Bypass refine cache; override authored model guard on `scan` | off |
 | `--max-concurrent N` | Parallel API calls during refinement | 5 |
 
 ## Two ways to refine
@@ -92,6 +92,21 @@ The heuristic scanner infers C4 elements from code structure:
 | `celery`, `rabbitmq`, `kafka`, `nats` | Container tagged `queue` |
 | `Dockerfile`, `docker-compose.yml` | Container boundaries |
 | `anthropic`, `stripe`, `telegram` | External systems |
+
+## Hand-authored models
+
+If you maintain a model.json by hand rather than generating it from source code, set `"authored": true` in the top-level object:
+
+```json
+{
+  "version": "1.0",
+  "scope": "myapp",
+  "authored": true,
+  "model": { ... }
+}
+```
+
+`c4 scan` checks for this flag before doing anything. When `authored:true` is present it prints a message to stderr and exits 0 — downstream steps (`views`, `link`) still run on the existing model. Pass `--force` to override the guard and let scan overwrite the file. The freshly scanned model will not carry the `authored` flag, so subsequent runs will scan normally unless you set it again.
 
 ## Storage
 

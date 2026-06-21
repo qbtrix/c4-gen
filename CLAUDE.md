@@ -15,14 +15,22 @@ go build -o c4 .
 go test -v ./...
 
 # Usage
-c4 scan <path> --scope <name>     # Heuristic AST scan
-c4 refine --scope <name>          # LLM refinement (needs ANTHROPIC_API_KEY)
-c4 views --scope <name>           # Generate view files
-c4 link --scope <name>            # Link to KB wiki articles
-c4 show --scope <name>            # Print model
-c4 stats --scope <name>           # Model statistics
-c4 clear --scope <name>           # Delete C4 data
+c4 scan <path> --scope <name>           # Heuristic AST scan
+c4 scan <path> --scope <name> --force   # Force scan even when authored:true
+c4 refine --scope <name>                # LLM refinement (needs ANTHROPIC_API_KEY)
+c4 views --scope <name>                 # Generate view files
+c4 link --scope <name>                  # Link to KB wiki articles
+c4 show --scope <name>                  # Print model
+c4 stats --scope <name>                 # Model statistics
+c4 clear --scope <name>                 # Delete C4 data
 ```
+
+## Authored model guard
+
+Set `"authored": true` in a model.json to opt out of scan overwrites.
+`c4 scan` detects this field and exits 0 without touching the file.
+`--force` bypasses the guard. The freshly scanned model does not carry
+the `authored` flag — re-set it manually if needed.
 
 ## Patterns
 
