@@ -4,24 +4,24 @@
 // Docker detection, framework/import detection, slugify, language detection.
 //
 // Changes applied:
-// - Added TestRelationshipLifting: verifies component-to-external relationships
-//   are lifted to system context view
-// - Added TestIDDeduplication: verifies container/component ID collisions are resolved
-// - Added TestAsyncRelationshipDetection: verifies celery/kafka imports tag relationships async
-// - Added TestRelationshipLiftingDedup: verifies duplicate lifted relationships are deduplicated
-// - Added TestSelfReferentialFiltered: verifies self-referential lifted relationships are filtered
-// - Added parallel refinement tests: TestParallelRefineStructure, TestRefineCacheHit,
-//   TestRefineCacheMiss, TestRefineCacheForce, TestRefineContentHash, TestDeepCloneModel
-// - Added agent-mode tests: TestRefinePrepareEmitsValidJSON,
-//   TestRefinePrepareRespectsCache, TestRefineAcceptMergesIntoModel,
-//   TestRefinePromptBuilderStability
-// - Added Mermaid view tests: TestSanitizeMermaidID, TestViewsMermaidFormatValidBlock,
-//   TestViewsMermaidFormatComponentCircles, TestViewsJSONFormatUnchanged,
-//   TestSanitizedIDCollisionWarning, TestEscapeMermaidLabel,
-//   TestRenderMermaidLabelQuoteEscaping
-// - Added authored guard tests: TestShouldSkipScan (unit tests for the pure
-//   helper), TestAuthoredModelPreservedWithoutForce,
-//   TestAuthoredModelOverwrittenWithForce
+//   - Added TestRelationshipLifting: verifies component-to-external relationships
+//     are lifted to system context view
+//   - Added TestIDDeduplication: verifies container/component ID collisions are resolved
+//   - Added TestAsyncRelationshipDetection: verifies celery/kafka imports tag relationships async
+//   - Added TestRelationshipLiftingDedup: verifies duplicate lifted relationships are deduplicated
+//   - Added TestSelfReferentialFiltered: verifies self-referential lifted relationships are filtered
+//   - Added parallel refinement tests: TestParallelRefineStructure, TestRefineCacheHit,
+//     TestRefineCacheMiss, TestRefineCacheForce, TestRefineContentHash, TestDeepCloneModel
+//   - Added agent-mode tests: TestRefinePrepareEmitsValidJSON,
+//     TestRefinePrepareRespectsCache, TestRefineAcceptMergesIntoModel,
+//     TestRefinePromptBuilderStability
+//   - Added Mermaid view tests: TestSanitizeMermaidID, TestViewsMermaidFormatValidBlock,
+//     TestViewsMermaidFormatComponentCircles, TestViewsJSONFormatUnchanged,
+//     TestSanitizedIDCollisionWarning, TestEscapeMermaidLabel,
+//     TestRenderMermaidLabelQuoteEscaping
+//   - Added authored guard tests: TestShouldSkipScan (unit tests for the pure
+//     helper), TestAuthoredModelPreservedWithoutForce,
+//     TestAuthoredModelOverwrittenWithForce
 package main
 
 import (
@@ -889,8 +889,8 @@ func TestCacheSaveLoad(t *testing.T) {
 	original := &ScanCache{
 		Version: 1,
 		Files: map[string]CacheEntry{
-			"main.go":      {Hash: "abc123", ScannedAt: "2026-04-07T10:00:00Z"},
-			"server.py":    {Hash: "def456", ScannedAt: "2026-04-07T10:01:00Z"},
+			"main.go":   {Hash: "abc123", ScannedAt: "2026-04-07T10:00:00Z"},
+			"server.py": {Hash: "def456", ScannedAt: "2026-04-07T10:01:00Z"},
 		},
 	}
 
@@ -2207,11 +2207,11 @@ func TestRefineCacheForce(t *testing.T) {
 func TestRefineContentHash(t *testing.T) {
 	// Verify hash is deterministic and only based on structural data
 	cont := Container{
-		ID:         "test-container",
-		Name:       "Test Container",
+		ID:          "test-container",
+		Name:        "Test Container",
 		Description: "Some description",
-		Technology: "Go",
-		Tags:       []string{"web", "api"},
+		Technology:  "Go",
+		Tags:        []string{"web", "api"},
 		Components: []Component{
 			{ID: "comp-b", Name: "B Component", Description: "Desc B", Technology: "Go"},
 			{ID: "comp-a", Name: "A Component", Description: "Desc A", Technology: "Python"},
@@ -2262,11 +2262,11 @@ func TestRefineContentHash(t *testing.T) {
 
 	// Component order should NOT matter (sorted by ID internally)
 	cont6 := Container{
-		ID:         "test-container",
-		Name:       "Test Container",
+		ID:          "test-container",
+		Name:        "Test Container",
 		Description: "Some description",
-		Technology: "Go",
-		Tags:       []string{"web", "api"},
+		Technology:  "Go",
+		Tags:        []string{"web", "api"},
 		Components: []Component{
 			{ID: "comp-a", Name: "A Component", Description: "Desc A", Technology: "Python"},
 			{ID: "comp-b", Name: "B Component", Description: "Desc B", Technology: "Go"},
@@ -2344,21 +2344,21 @@ func buildAgentTestModel(scope string) *C4Model {
 					Tags: []string{"internal"},
 					Containers: []Container{
 						{
-							ID:         "cont-a1",
-							Name:       "Container A1",
+							ID:          "cont-a1",
+							Name:        "Container A1",
 							Description: "First container in A",
-							Technology: "Go",
-							Tags:       []string{"web"},
+							Technology:  "Go",
+							Tags:        []string{"web"},
 							Components: []Component{
 								{ID: "comp-a1-x", Name: "Component X", Description: "X", Technology: "Go"},
 							},
 						},
 						{
-							ID:         "cont-a2",
-							Name:       "Container A2",
+							ID:          "cont-a2",
+							Name:        "Container A2",
 							Description: "Second container in A",
-							Technology: "Python",
-							Tags:       []string{"worker"},
+							Technology:  "Python",
+							Tags:        []string{"worker"},
 							Components: []Component{
 								{ID: "comp-a2-y", Name: "Component Y", Description: "Y", Technology: "Python"},
 							},
@@ -2370,11 +2370,11 @@ func buildAgentTestModel(scope string) *C4Model {
 					Tags: []string{"internal"},
 					Containers: []Container{
 						{
-							ID:         "cont-b1",
-							Name:       "Container B1",
+							ID:          "cont-b1",
+							Name:        "Container B1",
 							Description: "First container in B",
-							Technology: "TypeScript",
-							Tags:       []string{"frontend"},
+							Technology:  "TypeScript",
+							Tags:        []string{"frontend"},
 							Components: []Component{
 								{ID: "comp-b1-z", Name: "Component Z", Description: "Z", Technology: "React"},
 							},
@@ -2908,12 +2908,12 @@ func TestSanitizedIDCollisionWarning(t *testing.T) {
 			Systems: []System{
 				{
 					ID: "foo.bar", Name: "Foo Bar (dot)", Description: "System with dot",
-					Tags: []string{"internal"},
+					Tags:       []string{"internal"},
 					Containers: []Container{},
 				},
 				{
 					ID: "foo-bar", Name: "Foo Bar (dash)", Description: "System with dash",
-					Tags: []string{"external"},
+					Tags:       []string{"external"},
 					Containers: []Container{},
 				},
 			},
