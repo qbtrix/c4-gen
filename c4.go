@@ -8,32 +8,32 @@
 // External deps: none (stdlib only)
 //
 // Changes applied:
-// - Fix 1: Relationship lifting in generateViews — lifts container/component
-//   relationships to system context view and component relationships to
-//   container view, with dedup and self-referential filtering
-// - Fix 2: ID deduplication in assembleModel — appends "-core"/"-module"
-//   when container/component IDs collide with parent IDs, plus final dedup pass
-// - Fix 3: Async relationship detection — detects async patterns from imports
-//   and tags relationships as style "async" when appropriate
-// - Fix 4: Preserve technology fields in LLM refinement prompt — explicit
-//   instructions to never clear auto-detected technology values
-// - Fix 5: Parallel container refinement — refines each container via separate
-//   goroutines with a worker pool (max 5 concurrent), incremental refine via
-//   content hash caching in refine-cache.json, --force and --max-concurrent flags
-// - Fix 6: Agent mode for refine — --prepare emits per-container prompts as JSON
-//   (no API calls); --accept reads compiled refinements from stdin and merges
-//   into model + cache. buildRefinePrompt extracted as pure helper used by both
-//   live refine and agent-mode prepare path.
-// - Fix 7: Mermaid view format — adds --format=mermaid to 'c4 views'; emits
-//   .md files with graph TB blocks. Level-specific shapes: rectangles for
-//   system context, rounded rects for containers, circles for components.
-//   Node IDs sanitized (hyphens/dots/spaces → underscores); collisions get a
-//   6-char sha hash suffix with a stderr warning. Labels resolved from model;
-//   label quotes escaped to &quot; so names like `API "v2"` don't break syntax.
-// - Fix 8: Authored model guard — C4Model gains an `authored` bool field
-//   (omitempty). When model.json carries authored:true, `c4 scan` skips the
-//   overwrite and exits 0 so downstream steps (views, link) run on the
-//   hand-authored model unchanged. Use --force to override the guard.
+//   - Fix 1: Relationship lifting in generateViews — lifts container/component
+//     relationships to system context view and component relationships to
+//     container view, with dedup and self-referential filtering
+//   - Fix 2: ID deduplication in assembleModel — appends "-core"/"-module"
+//     when container/component IDs collide with parent IDs, plus final dedup pass
+//   - Fix 3: Async relationship detection — detects async patterns from imports
+//     and tags relationships as style "async" when appropriate
+//   - Fix 4: Preserve technology fields in LLM refinement prompt — explicit
+//     instructions to never clear auto-detected technology values
+//   - Fix 5: Parallel container refinement — refines each container via separate
+//     goroutines with a worker pool (max 5 concurrent), incremental refine via
+//     content hash caching in refine-cache.json, --force and --max-concurrent flags
+//   - Fix 6: Agent mode for refine — --prepare emits per-container prompts as JSON
+//     (no API calls); --accept reads compiled refinements from stdin and merges
+//     into model + cache. buildRefinePrompt extracted as pure helper used by both
+//     live refine and agent-mode prepare path.
+//   - Fix 7: Mermaid view format — adds --format=mermaid to 'c4 views'; emits
+//     .md files with graph TB blocks. Level-specific shapes: rectangles for
+//     system context, rounded rects for containers, circles for components.
+//     Node IDs sanitized (hyphens/dots/spaces → underscores); collisions get a
+//     6-char sha hash suffix with a stderr warning. Labels resolved from model;
+//     label quotes escaped to &quot; so names like `API "v2"` don't break syntax.
+//   - Fix 8: Authored model guard — C4Model gains an `authored` bool field
+//     (omitempty). When model.json carries authored:true, `c4 scan` skips the
+//     overwrite and exits 0 so downstream steps (views, link) run on the
+//     hand-authored model unchanged. Use --force to override the guard.
 package main
 
 import (
@@ -147,8 +147,8 @@ type ViewRelation struct {
 
 // ScanCache stores content hashes for incremental rebuilds.
 type ScanCache struct {
-	Version int                    `json:"version"`
-	Files   map[string]CacheEntry  `json:"files"`
+	Version int                   `json:"version"`
+	Files   map[string]CacheEntry `json:"files"`
 }
 
 // CacheEntry tracks the hash and scan timestamp for a single file.
@@ -197,50 +197,50 @@ type CodeFunc struct {
 // frameworkPatterns maps import patterns to container tags.
 var frameworkPatterns = map[string]string{
 	// Databases
-	"sqlalchemy":    "database",
-	"pymongo":       "database",
-	"redis":         "database",
-	"psycopg":       "database",
-	"pg":            "database",
-	"mysql":         "database",
-	"sqlite3":       "database",
-	"database/sql":  "database",
-	"gorm":          "database",
-	"prisma":        "database",
-	"mongoose":      "database",
-	"typeorm":       "database",
-	"sequelize":     "database",
-	"knex":          "database",
+	"sqlalchemy":   "database",
+	"pymongo":      "database",
+	"redis":        "database",
+	"psycopg":      "database",
+	"pg":           "database",
+	"mysql":        "database",
+	"sqlite3":      "database",
+	"database/sql": "database",
+	"gorm":         "database",
+	"prisma":       "database",
+	"mongoose":     "database",
+	"typeorm":      "database",
+	"sequelize":    "database",
+	"knex":         "database",
 	// Web frameworks
-	"fastapi":       "web",
-	"flask":         "web",
-	"django":        "web",
-	"express":       "web",
-	"gin":           "web",
-	"fiber":         "web",
-	"echo":          "web",
-	"chi":           "web",
-	"net/http":      "web",
-	"koa":           "web",
-	"hono":          "web",
-	"next":          "web",
-	"nuxt":          "web",
+	"fastapi":  "web",
+	"flask":    "web",
+	"django":   "web",
+	"express":  "web",
+	"gin":      "web",
+	"fiber":    "web",
+	"echo":     "web",
+	"chi":      "web",
+	"net/http": "web",
+	"koa":      "web",
+	"hono":     "web",
+	"next":     "web",
+	"nuxt":     "web",
 	// Message queues
-	"celery":        "queue",
-	"rabbitmq":      "queue",
-	"kafka":         "queue",
-	"nats":          "queue",
-	"amqplib":       "queue",
-	"bull":          "queue",
-	"kombu":         "queue",
-	"pika":          "queue",
+	"celery":   "queue",
+	"rabbitmq": "queue",
+	"kafka":    "queue",
+	"nats":     "queue",
+	"amqplib":  "queue",
+	"bull":     "queue",
+	"kombu":    "queue",
+	"pika":     "queue",
 	// gRPC / RPC
-	"grpc":          "grpc",
-	"protobuf":      "grpc",
+	"grpc":     "grpc",
+	"protobuf": "grpc",
 	// Auth
-	"jwt":           "auth",
-	"oauth":         "auth",
-	"passport":      "auth",
+	"jwt":      "auth",
+	"oauth":    "auth",
+	"passport": "auth",
 }
 
 // asyncPatterns maps import/usage patterns that indicate asynchronous communication.
@@ -264,7 +264,7 @@ var asyncPatterns = map[string]bool{
 	"pubsub":       true,
 	"redis":        true,
 	"goroutine":    true,
-	"chan":          true,
+	"chan":         true,
 	"signal":       true,
 	"dispatch":     true,
 	"emit":         true,
@@ -272,20 +272,20 @@ var asyncPatterns = map[string]bool{
 
 // externalServicePatterns maps config/import patterns to external systems.
 var externalServicePatterns = map[string]string{
-	"anthropic":     "Anthropic API",
-	"openai":        "OpenAI API",
-	"stripe":        "Stripe Payments",
-	"twilio":        "Twilio SMS",
-	"sendgrid":      "SendGrid Email",
-	"aws":           "AWS",
-	"s3":            "AWS S3",
-	"sqs":           "AWS SQS",
-	"gcloud":        "Google Cloud",
-	"firebase":      "Firebase",
-	"telegram":      "Telegram Bot API",
-	"slack":         "Slack API",
-	"discord":       "Discord API",
-	"github":        "GitHub API",
+	"anthropic": "Anthropic API",
+	"openai":    "OpenAI API",
+	"stripe":    "Stripe Payments",
+	"twilio":    "Twilio SMS",
+	"sendgrid":  "SendGrid Email",
+	"aws":       "AWS",
+	"s3":        "AWS S3",
+	"sqs":       "AWS SQS",
+	"gcloud":    "Google Cloud",
+	"firebase":  "Firebase",
+	"telegram":  "Telegram Bot API",
+	"slack":     "Slack API",
+	"discord":   "Discord API",
+	"github":    "GitHub API",
 }
 
 // --- Storage Paths ---
@@ -849,11 +849,11 @@ func exprName(expr ast.Expr) string {
 // --- Python Parser (regex-based) ---
 
 var (
-	pyClassRe    = regexp.MustCompile(`(?m)^class\s+(\w+)\s*(?:\(([^)]*)\))?\s*:`)
-	pyFuncRe     = regexp.MustCompile(`(?m)^(\s*)(async\s+)?def\s+(\w+)\s*\(([^)]*)\)(?:\s*->\s*([^\s:]+))?\s*:`)
-	pyImportRe   = regexp.MustCompile(`(?m)^(?:from\s+(\S+)\s+)?import\s+(.+)$`)
+	pyClassRe     = regexp.MustCompile(`(?m)^class\s+(\w+)\s*(?:\(([^)]*)\))?\s*:`)
+	pyFuncRe      = regexp.MustCompile(`(?m)^(\s*)(async\s+)?def\s+(\w+)\s*\(([^)]*)\)(?:\s*->\s*([^\s:]+))?\s*:`)
+	pyImportRe    = regexp.MustCompile(`(?m)^(?:from\s+(\S+)\s+)?import\s+(.+)$`)
 	pyDocstringRe = regexp.MustCompile(`(?m)^\s*"""((?s:.*?))"""`)
-	pyConstRe    = regexp.MustCompile(`(?m)^([A-Z][A-Z0-9_]+)\s*=`)
+	pyConstRe     = regexp.MustCompile(`(?m)^([A-Z][A-Z0-9_]+)\s*=`)
 )
 
 func parsePython(path, source string) *CodeModule {
@@ -1238,12 +1238,12 @@ func parseDockerCompose(content string) []DockerService {
 
 // ScanResult holds what the heuristic scanner found before assembling a model.
 type ScanResult struct {
-	Modules         []*CodeModule
-	ContainerDirs   map[string]bool
-	PackageDirs     map[string]bool
-	DockerServices  []DockerService
-	HasDockerfile   bool
-	ConfigURLs      map[string]string // external service URLs found in config
+	Modules        []*CodeModule
+	ContainerDirs  map[string]bool
+	PackageDirs    map[string]bool
+	DockerServices []DockerService
+	HasDockerfile  bool
+	ConfigURLs     map[string]string // external service URLs found in config
 }
 
 func heuristicScan(rootPath string, cache *ScanCache) (*ScanResult, int, int) {
@@ -1809,10 +1809,10 @@ func generateViews(scope string, model *C4Model, format string) (int, error) {
 
 	// System Context view
 	contextView := &C4View{
-		Level:       "context",
-		Title:       fmt.Sprintf("System Context -- %s", model.Scope),
-		Description: fmt.Sprintf("How %s fits in its ecosystem", model.Scope),
-		Elements:    []string{},
+		Level:         "context",
+		Title:         fmt.Sprintf("System Context -- %s", model.Scope),
+		Description:   fmt.Sprintf("How %s fits in its ecosystem", model.Scope),
+		Elements:      []string{},
 		Relationships: []ViewRelation{},
 	}
 
@@ -1867,10 +1867,10 @@ func generateViews(scope string, model *C4Model, format string) (int, error) {
 
 	// Container view
 	containerView := &C4View{
-		Level:       "container",
-		Title:       fmt.Sprintf("Containers -- %s", model.Scope),
-		Description: fmt.Sprintf("Container-level view of %s", model.Scope),
-		Elements:    []string{},
+		Level:         "container",
+		Title:         fmt.Sprintf("Containers -- %s", model.Scope),
+		Description:   fmt.Sprintf("Container-level view of %s", model.Scope),
+		Elements:      []string{},
 		Relationships: []ViewRelation{},
 	}
 
@@ -1928,10 +1928,10 @@ func generateViews(scope string, model *C4Model, format string) (int, error) {
 			}
 
 			compView := &C4View{
-				Level:       "component",
-				Title:       fmt.Sprintf("Components -- %s", c.Name),
-				Description: fmt.Sprintf("Component-level view of %s", c.Name),
-				Elements:    []string{},
+				Level:         "component",
+				Title:         fmt.Sprintf("Components -- %s", c.Name),
+				Description:   fmt.Sprintf("Component-level view of %s", c.Name),
+				Elements:      []string{},
 				Relationships: []ViewRelation{},
 			}
 
